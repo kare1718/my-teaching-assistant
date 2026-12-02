@@ -1,6 +1,11 @@
 import { useMemo, useRef } from 'react';
-
-const CHOICE_LABELS = ['', '①', '②', '③', '④', '⑤'];
+import {
+  CHOICE_SYMBOLS,
+  clampChoiceCount,
+  toChoiceArray,
+  hasAnswerValue,
+  formatChoiceLabel,
+} from '../lib/omrChoices';
 
 // 깔끔한 화이트 & 딥 네이비 + 저채도 종이 팔레트 (형광색 배제)
 const P = {
@@ -54,7 +59,7 @@ export default function StudentOmrSheet({
   const rowRefs = useRef({});
 
   const numQ = exam.questionCount || 20;
-  const numC = exam.choiceCount || 5;
+  const numC = clampChoiceCount(exam.choiceCount || 5);
   const locked = exam.lockedQuestions || {};
   const prevWrong = exam.previousWrongAnswers || {};
   const lockedCount = Object.keys(locked).length;
@@ -63,13 +68,20 @@ export default function StudentOmrSheet({
     exam.resubmitMode === 'wrong_only' &&
     lockedCount > 0;
 
-  const pointsByNum = useMemo(() => {
+  const metaByNum = useMemo(() => {
     const map = {};
     (exam.questionMeta || []).forEach((q) => {
-      map[q.num] = q.points;
+      map[q.num] = q;
     });
     return map;
   }, [exam.questionMeta]);
+
+  const hasAnyMultiOrExtended = useMemo(
+    () =>
+      numC > 5 ||
+      (exam.questionMeta || []).some((q) => q.multiSelect || (q.numChoices && q.numChoices > 5)),
+    [exam.questionMeta, numC]
+  );
 
   const allQuestions = useMemo(
     () => Array.from({ length: numQ }, (_, i) => i + 1),
@@ -77,7 +89,7 @@ export default function StudentOmrSheet({
   );
 
   const unmarkedQuestions = useMemo(
-    () => allQuestions.filter((qNum) => locked[qNum] === undefined && !markingAnswers[qNum]),
+    () => allQuestions.filter((qNum) => locked[qNum] === undefined && !hasAnswerValue(markingAnswers[qNum])),
     [allQuestions, locked, markingAnswers]
   );
 
@@ -155,7 +167,7 @@ export default function StudentOmrSheet({
                 {exam.attemptNum}차 {isRetryWrongOnly ? '오답 재도전' : 'OMR 답안지'}
               </span>
               <span style={{ fontFamily: FONT_DISPLAY, fontSize: 11.5, color: 'rgba(241, 245, 249, 0.72)', fontWeight: 500 }}>
-                {numQ}문항 · {numC}지선다 · {exam.maxScore}점 만점
+                {numQ}문항 · 기본 {numC}지선다{hasAnyMultiOrExtended ? ' (복수·확장 선지 포함)' : ''} · {exam.maxScore}점 만점
               </span>
             </div>
             <div
@@ -297,7 +309,7 @@ export default function StudentOmrSheet({
         </span>
         {allQuestions.map((qNum) => {
           const isLocked = isRetryWrongOnly && locked[qNum] !== undefined;
-          const isMarked = !isLocked && Boolean(markingAnswers[qNum]);
+          const isMarked = !isLocked && hasAnswerValue(markingAnswers[qNum]);
           const isPrevWrong = !isLocked && prevWrong[qNum] !== undefined;
           return (
             <button
@@ -340,7 +352,7 @@ export default function StudentOmrSheet({
                       ? P.brickText
                       : P.muted,
               }}
-              title={`${qNum}번: ${isLocked ? '정답 잠금' : isMarked ? `${markingAnswers[qNum]}번 마킹됨` : '미마킹'}`}
+              title={`${qNum}번: ${isLocked ? '정답 잠금' : isMarked ? `${formatChoiceLabel(markingAnswers[qNum])} 마킹됨` : '미마킹'}`}
             >
               {isLocked ? '✓' : qNum}
             </button>
@@ -386,6 +398,7 @@ export default function StudentOmrSheet({
           {questionBlocks.map((block, bIdx) => {
             const firstQ = block[0];
             const lastQ = block[block.length - 1];
+            const headerCols = Math.min(5, numC);
             return (
               <div
                 key={bIdx}
@@ -414,10 +427,10 @@ export default function StudentOmrSheet({
                   <span style={{ letterSpacing: '0.02em' }}>
                     {String(firstQ).padStart(2, '0')} — {String(lastQ).padStart(2, '0')}
                   </span>
-                  <div style={{ display: 'flex', gap: 8, paddingRight: 1, fontSize: 11, color: P.muted }}>
-                    {Array.from({ length: numC }, (_, i) => i + 1).map((c) => (
-                      <span key={c} style={{ width: 30, textAlign: 'center' }}>
-                        {CHOICE_LABELS[c]}
+                  <div className="omr-header-cols" style={{ display: 'flex', gap: 8, paddingRight: 1, fontSize: 11, color: P.muted }}>
+                    {Array.from({ length: headerCols }, (_, i) => i + 1).map((c) => (
+                      <span key={c} className="omr-header-col-cell" style={{ width: 30, textAlign: 'center' }}>
+                        {CHOICE_SYMBOLS[c]}
                       </span>
                     ))}
                   </div>
@@ -426,10 +439,75 @@ export default function StudentOmrSheet({
                 {/* 문항 행 */}
                 <div>
                   {block.map((qNum, rowIdx) => {
+                    const qMeta = metaByNum[qNum] || {};
+                    const qChoices = clampChoiceCount(qMeta.numChoices || numC);
+                    const isMulti = Boolean(qMeta.multiSelect);
                     const isLocked = isRetryWrongOnly && locked[qNum] !== undefined;
-                    const selectedChoice = isLocked ? Number(locked[qNum]) : Number(markingAnswers[qNum] || 0);
-                    const prevWrongChoice = prevWrong[qNum] !== undefined ? Number(prevWrong[qNum]) : null;
-                    const qPoints = pointsByNum[qNum];
+                    const selectedSet = new Set(
+                      toChoiceArray(isLocked ? locked[qNum] : markingAnswers[qNum], qChoices)
+                    );
+                    const prevWrongArr = !isLocked && prevWrong[qNum] !== undefined
+                      ? toChoiceArray(prevWrong[qNum], qChoices)
+                      : [];
+                    const prevWrongSet = new Set(prevWrongArr);
+                    const qPoints = qMeta.points;
+                    const hasMarked = selectedSet.size > 0;
+                    const isExtended = qChoices > 5;
+
+                    const renderBubble = (choiceNum) => {
+                      const isSelected = selectedSet.has(choiceNum);
+                      const wasPrevWrong = !isLocked && prevWrongSet.has(choiceNum);
+                      return (
+                        <button
+                          key={choiceNum}
+                          type="button"
+                          disabled={isLocked}
+                          onClick={() => onSelectBubble(qNum, choiceNum, isMulti)}
+                          className="omr-oval-btn"
+                          style={{
+                            fontFamily: FONT_DISPLAY,
+                            width: 30,
+                            height: isExtended ? 32 : 36,
+                            borderRadius: 999,
+                            border: isSelected
+                              ? `1.5px solid ${isLocked ? P.sageFill : P.ink}`
+                              : wasPrevWrong
+                                ? `1.5px dashed ${P.brickBorder}`
+                                : `1.5px solid ${P.bubbleBorder}`,
+                            background: isSelected
+                              ? isLocked
+                                ? P.sageFill
+                                : P.ink
+                              : wasPrevWrong
+                                ? P.brickBg
+                                : P.paper,
+                            color: isSelected
+                              ? '#FFFFFF'
+                              : wasPrevWrong
+                                ? P.brickText
+                                : P.bubbleText,
+                            fontSize: choiceNum >= 10 ? 11.5 : 13,
+                            fontWeight: 600,
+                            cursor: isLocked ? 'not-allowed' : 'pointer',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            padding: 0,
+                            textDecoration: wasPrevWrong && !isSelected ? 'line-through' : 'none',
+                            transition: 'transform 0.1s ease, background 0.12s ease, border-color 0.12s ease',
+                          }}
+                          title={
+                            isLocked
+                              ? `${qNum}번: 1차 정답 확정 (${choiceNum}번)`
+                              : wasPrevWrong
+                                ? `1차에서 틀렸던 선택지 (${choiceNum}번)`
+                                : `${qNum}번 문항 ${choiceNum}번 ${isMulti ? '복수 마킹' : '마킹'}`
+                          }
+                        >
+                          {choiceNum}
+                        </button>
+                      );
+                    };
 
                     return (
                       <div
@@ -441,7 +519,8 @@ export default function StudentOmrSheet({
                           display: 'flex',
                           alignItems: 'center',
                           justifyContent: 'space-between',
-                          padding: '7px 12px 7px 8px',
+                          gap: 8,
+                          padding: isExtended ? '8px 12px 8px 8px' : '7px 12px 7px 8px',
                           borderBottom: rowIdx < block.length - 1 ? `1px solid ${P.borderSoft}` : 'none',
                           background: isLocked
                             ? P.sageBg
@@ -459,7 +538,7 @@ export default function StudentOmrSheet({
                               width: 3.5,
                               height: 12,
                               borderRadius: 1,
-                              background: selectedChoice ? P.ink : '#D6DDE8',
+                              background: hasMarked ? P.ink : '#D6DDE8',
                               flexShrink: 0,
                               transition: 'background 0.15s ease',
                             }}
@@ -472,12 +551,12 @@ export default function StudentOmrSheet({
                               borderRadius: 5,
                               background: isLocked
                                 ? '#E2EDE7'
-                                : prevWrongChoice
+                                : prevWrongArr.length > 0
                                   ? P.brickBg
                                   : P.navyTint,
                               color: isLocked
                                 ? P.sageText
-                                : prevWrongChoice
+                                : prevWrongArr.length > 0
                                   ? P.brickText
                                   : P.navySoft,
                               fontWeight: 700,
@@ -492,10 +571,25 @@ export default function StudentOmrSheet({
                             {qNum}
                           </div>
 
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
                             {exam.scoringType === 'individual' && qPoints !== undefined && (
                               <span style={{ fontFamily: FONT_DISPLAY, fontSize: 10.5, color: P.muted, fontWeight: 500 }}>
                                 {qPoints}점
+                              </span>
+                            )}
+                            {isMulti && (
+                              <span style={{
+                                fontFamily: FONT_DISPLAY, fontSize: 9.5, fontWeight: 700,
+                                padding: '1px 5px', borderRadius: 4,
+                                background: P.navyTint, color: P.navy, border: `1px solid ${P.border}`,
+                                whiteSpace: 'nowrap', width: 'fit-content',
+                              }}>
+                                모두 고르시오
+                              </span>
+                            )}
+                            {isExtended && qChoices !== numC && (
+                              <span style={{ fontFamily: FONT_DISPLAY, fontSize: 9.5, color: P.muted, fontWeight: 600, whiteSpace: 'nowrap' }}>
+                                {qChoices}지선다
                               </span>
                             )}
                             {isLocked && (
@@ -503,71 +597,29 @@ export default function StudentOmrSheet({
                                 정답 잠금
                               </span>
                             )}
-                            {!isLocked && prevWrongChoice && (
+                            {!isLocked && prevWrongArr.length > 0 && (
                               <span style={{ fontFamily: FONT_DISPLAY, fontSize: 10.5, color: P.brickText, fontWeight: 600, whiteSpace: 'nowrap' }}>
-                                1차 {CHOICE_LABELS[prevWrongChoice]}
+                                1차 {formatChoiceLabel(prevWrongArr, true)}
                               </span>
                             )}
                           </div>
                         </div>
 
-                        {/* 세로 타원형 OMR 마킹 버블 */}
-                        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                          {Array.from({ length: numC }, (_, i) => i + 1).map((choiceNum) => {
-                            const isSelected = selectedChoice === choiceNum;
-                            const wasPrevWrong = !isLocked && prevWrongChoice === choiceNum;
-                            return (
-                              <button
-                                key={choiceNum}
-                                type="button"
-                                disabled={isLocked}
-                                onClick={() => onSelectBubble(qNum, choiceNum)}
-                                className="omr-oval-btn"
-                                style={{
-                                  fontFamily: FONT_DISPLAY,
-                                  width: 30,
-                                  height: 36,
-                                  borderRadius: 999,
-                                  border: isSelected
-                                    ? `1.5px solid ${isLocked ? P.sageFill : P.ink}`
-                                    : wasPrevWrong
-                                      ? `1.5px dashed ${P.brickBorder}`
-                                      : `1.5px solid ${P.bubbleBorder}`,
-                                  background: isSelected
-                                    ? isLocked
-                                      ? P.sageFill
-                                      : P.ink
-                                    : wasPrevWrong
-                                      ? P.brickBg
-                                      : P.paper,
-                                  color: isSelected
-                                    ? '#FFFFFF'
-                                    : wasPrevWrong
-                                      ? P.brickText
-                                      : P.bubbleText,
-                                  fontSize: 13,
-                                  fontWeight: 600,
-                                  cursor: isLocked ? 'not-allowed' : 'pointer',
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  justifyContent: 'center',
-                                  padding: 0,
-                                  textDecoration: wasPrevWrong && !isSelected ? 'line-through' : 'none',
-                                  transition: 'transform 0.1s ease, background 0.12s ease, border-color 0.12s ease',
-                                }}
-                                title={
-                                  isLocked
-                                    ? `${qNum}번: 1차 정답 확정 (${choiceNum}번)`
-                                    : wasPrevWrong
-                                      ? `1차에서 틀렸던 선택지 (${choiceNum}번)`
-                                      : `${qNum}번 문항 ${choiceNum}번 마킹`
-                                }
-                              >
-                                {choiceNum}
-                              </button>
-                            );
-                          })}
-                        </div>
+                        {/* 세로 타원형 OMR 마킹 버블 (6~10지선다는 5+N 2줄 배치로 모바일/PC 모두 깔끔 유지) */}
+                        {isExtended ? (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 5, alignItems: 'flex-end' }}>
+                            <div className="omr-bubble-row" style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                              {[1, 2, 3, 4, 5].map(renderBubble)}
+                            </div>
+                            <div className="omr-bubble-row" style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                              {Array.from({ length: qChoices - 5 }, (_, i) => i + 6).map(renderBubble)}
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="omr-bubble-row" style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                            {Array.from({ length: qChoices }, (_, i) => i + 1).map(renderBubble)}
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -661,6 +713,22 @@ export default function StudentOmrSheet({
         }
         .omr-oval-btn:not(:disabled):hover {
           border-color: ${P.navy} !important;
+        }
+        @media (max-width: 440px) {
+          .omr-sheet-shell .omr-oval-btn {
+            width: 28px !important;
+            height: 32px !important;
+            font-size: 12px !important;
+          }
+          .omr-sheet-shell .omr-bubble-row {
+            gap: 5px !important;
+          }
+          .omr-sheet-shell .omr-header-cols {
+            gap: 5px !important;
+          }
+          .omr-sheet-shell .omr-header-col-cell {
+            width: 28px !important;
+          }
         }
       `}</style>
     </div>

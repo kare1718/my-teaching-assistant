@@ -16,9 +16,13 @@ const ALLOWED_MIMES = new Set([
 
 const CIRCLED_TO_NUM = {
   '①': 1, '②': 2, '③': 3, '④': 4, '⑤': 5,
+  '⑥': 6, '⑦': 7, '⑧': 8, '⑨': 9, '⑩': 10,
   '1': 1, '2': 2, '3': 3, '4': 4, '5': 5,
+  '6': 6, '7': 7, '8': 8, '9': 9, '10': 10,
   'a': 1, 'b': 2, 'c': 3, 'd': 4, 'e': 5,
+  'f': 6, 'g': 7, 'h': 8, 'i': 9, 'j': 10,
   'A': 1, 'B': 2, 'C': 3, 'D': 4, 'E': 5,
+  'F': 6, 'G': 7, 'H': 8, 'I': 9, 'J': 10,
 };
 
 function detectMimeFromBuffer(buf, fallbackMime = '') {
@@ -48,27 +52,59 @@ function detectMimeFromBuffer(buf, fallbackMime = '') {
   return null;
 }
 
-function normalizeChoiceAnswer(raw, maxChoices = 5) {
+function normalizeChoiceAnswer(raw, maxChoices = 10) {
   if (raw === null || raw === undefined || raw === '') return null;
-  if (typeof raw === 'number' && Number.isInteger(raw)) {
-    return raw >= 1 && raw <= maxChoices ? raw : null;
+  const cap = Math.max(3, Math.min(10, Number(maxChoices) || 10));
+
+  // 배열 형태 (복수 정답: [1, 3] 또는 ["①", "③"])
+  if (Array.isArray(raw)) {
+    const set = new Set();
+    for (const entry of raw) {
+      const parsed = normalizeChoiceAnswer(entry, cap);
+      if (Array.isArray(parsed)) parsed.forEach(x => set.add(x));
+      else if (Number.isInteger(parsed)) set.add(parsed);
+    }
+    const arr = Array.from(set).sort((a, b) => a - b);
+    if (arr.length === 0) return null;
+    return arr.length === 1 ? arr[0] : arr;
   }
+
+  if (typeof raw === 'number' && Number.isInteger(raw)) {
+    return raw >= 1 && raw <= cap ? raw : null;
+  }
+
   const str = String(raw).trim();
   if (CIRCLED_TO_NUM[str] !== undefined) {
     const n = CIRCLED_TO_NUM[str];
-    return n >= 1 && n <= maxChoices ? n : null;
+    return n >= 1 && n <= cap ? n : null;
   }
-  // 예: "③번", "3번", "(3)" 등
-  const circledMatch = str.match(/[①②③④⑤]/);
-  if (circledMatch) {
-    const n = CIRCLED_TO_NUM[circledMatch[0]];
-    return n >= 1 && n <= maxChoices ? n : null;
+
+  // 원문자 여러 개 또는 단일 원문자 (예: "①, ③, ⑤", "③번")
+  const circledMatches = str.match(/[①②③④⑤⑥⑦⑧⑨⑩]/g);
+  if (circledMatches && circledMatches.length > 0) {
+    const set = new Set();
+    circledMatches.forEach(ch => {
+      const n = CIRCLED_TO_NUM[ch];
+      if (n >= 1 && n <= cap) set.add(n);
+    });
+    const arr = Array.from(set).sort((a, b) => a - b);
+    if (arr.length === 0) return null;
+    return arr.length === 1 ? arr[0] : arr;
   }
-  const digitMatch = str.match(/^[\(\[\s]*([1-5])[\)\]\s번.]*$/);
-  if (digitMatch) {
-    const n = Number(digitMatch[1]);
-    return n >= 1 && n <= maxChoices ? n : null;
+
+  // 콤마/공백 구분 복수 숫자 (예: "1, 3, 5", "2, 8, 10")
+  if (/^[\(\[\s]*(10|[1-9])([\s,+/·]+(10|[1-9]))*[\)\]\s번.]*$/.test(str)) {
+    const nums = str.match(/10|[1-9]/g) || [];
+    const set = new Set();
+    nums.forEach(s => {
+      const n = Number(s);
+      if (n >= 1 && n <= cap) set.add(n);
+    });
+    const arr = Array.from(set).sort((a, b) => a - b);
+    if (arr.length === 0) return null;
+    return arr.length === 1 ? arr[0] : arr;
   }
+
   return null;
 }
 
@@ -91,7 +127,7 @@ function parseGeminiJSON(text) {
 }
 
 /**
- * Gemini 추출 JSON을 서버에서 안전하게 정규화·검증
+ * Gemini 추출 JSON을 서버에서 안전하게 정규화·검증 (최대 10지선다 + 복수정답 지원)
  */
 function sanitizeParsedAnswerKey(rawParsed, options = {}) {
   const warnings = [];
@@ -108,8 +144,8 @@ function sanitizeParsedAnswerKey(rawParsed, options = {}) {
       ? rawParsed
       : [];
 
-  let numChoices = Number(rawParsed.numChoices || options.expectedNumChoices || 5);
-  if (![3, 4, 5].includes(numChoices)) numChoices = 5;
+  let numChoices = parseInt(rawParsed.numChoices || options.expectedNumChoices || 5, 10);
+  if (!Number.isInteger(numChoices) || numChoices < 3 || numChoices > 10) numChoices = 5;
 
   const subjectiveSet = new Set();
   if (Array.isArray(rawParsed.subjectiveQuestions)) {
@@ -132,7 +168,12 @@ function sanitizeParsedAnswerKey(rawParsed, options = {}) {
       continue;
     }
 
-    const ans = normalizeChoiceAnswer(item.answer, 5);
+    const itemChoicesRaw = parseInt(item.numChoices, 10);
+    const itemChoices = Number.isInteger(itemChoicesRaw) && itemChoicesRaw >= 3 && itemChoicesRaw <= 10
+      ? itemChoicesRaw
+      : null;
+
+    const ans = normalizeChoiceAnswer(item.answer, 10);
     if (ans === null) {
       // 정답이 숫자가 아닌 서술형 텍스트일 수 있음
       if (item.answer && String(item.answer).trim().length > 0) {
@@ -140,7 +181,10 @@ function sanitizeParsedAnswerKey(rawParsed, options = {}) {
       }
       continue;
     }
-    if (ans > maxChoiceSeen) maxChoiceSeen = ans;
+    const ansArr = Array.isArray(ans) ? ans : [ans];
+    const itemMaxChoice = Math.max(...ansArr);
+    if (!itemChoices && itemMaxChoice > maxChoiceSeen) maxChoiceSeen = itemMaxChoice;
+    const effItemChoices = itemChoices ? Math.max(itemChoices, itemMaxChoice) : (itemMaxChoice > numChoices ? Math.min(10, itemMaxChoice) : null);
 
     let points = null;
     if (item.points !== null && item.points !== undefined && item.points !== '') {
@@ -164,9 +208,13 @@ function sanitizeParsedAnswerKey(rawParsed, options = {}) {
       ? item.explanation.trim().slice(0, 500)
       : null;
 
+    const isMulti = Boolean(item.multiSelect || (Array.isArray(ans) && ans.length > 1));
+
     byNum.set(num, {
       num,
       answer: ans,
+      ...(effItemChoices && effItemChoices !== numChoices ? { numChoices: effItemChoices } : {}),
+      ...(isMulti ? { multiSelect: true } : {}),
       ...(points !== null ? { points } : {}),
       ...(page !== null ? { page } : {}),
       ...(category ? { category } : {}),
@@ -175,12 +223,12 @@ function sanitizeParsedAnswerKey(rawParsed, options = {}) {
   }
 
   if (maxChoiceSeen > numChoices) {
-    numChoices = maxChoiceSeen <= 4 ? 4 : 5;
+    numChoices = Math.min(10, maxChoiceSeen <= 5 ? 5 : maxChoiceSeen);
   }
 
   const questions = Array.from(byNum.values()).sort((a, b) => a.num - b.num);
   if (questions.length === 0) {
-    throw new Error('객관식 정답(①~⑤ / 1~5)을 찾지 못했습니다. 정답표가 포함된 페이지의 PDF나 이미지를 올려주세요.');
+    throw new Error('객관식 정답(①~⑩ / 1~10)을 찾지 못했습니다. 정답표가 포함된 페이지의 PDF나 이미지를 올려주세요.');
   }
 
   const maxQuestionNum = questions[questions.length - 1].num;
@@ -355,14 +403,15 @@ ${hintLines.join('\n')}
 
 핵심 규칙:
 1. 문서에 '빠른 정답표'(표 형태)와 '문항별 해설'이 모두 있으면, 빠른 정답표를 우선 기준으로 삼고 해설에서 영역·배점·해설 시작 쪽수(page)를 보강하라.
-2. 원문자(①=1, ②=2, ③=3, ④=4, ⑤=5)나 알파벳(A=1..E=5)은 반드시 정수 1~5로 변환하라.
-3. 문항 번호(num)는 1부터 시작하는 정수로 추출하라. 표가 가로/세로 다단(예: 1~15, 16~30, 31~45)으로 나뉘어 있어도 문항 번호와 정답이 1칸도 밀리지 않도록 정확히 매칭하라.
-4. 서술형·단답형·주관식 문항(객관식 1~5번 선택지가 아닌 문항)은 questions에 넣지 말고 subjectiveQuestions 배열에 문항 번호만 기록하라.
-5. 배점(예: 2점, 3점, 3.2점, 4.1점 등)이 적혀 있으면 points에 숫자(소수 가능)로 넣어라. 없으면 null.
-6. 영역(예: 독서, 문학, 문법, 화법과 작문, 언어와 매체 등)이 구분되어 있으면 category에 간결하게 넣어라. 없으면 null.
-7. PDF 해설지인 경우 각 문항의 해설이 시작되는 PDF 페이지 번호(1부터 시작)를 알 수 있으면 page에 정수로 넣어라.
-8. 절대 추측하거나 지어내지 마라. 글자가 흐리거나 복수정답·오타가 의심되면 warnings 배열에 문항 번호와 이유를 적어라.
-9. 시험 정답표나 해설지가 전혀 아닌 문서라면 {"error": "문서에서 시험 정답표를 찾을 수 없습니다."}만 반환하라.
+2. 원문자(①=1, ②=2, ..., ⑤=5, ⑥=6, ..., ⑩=10)나 알파벳(A=1..J=10)은 반드시 정수 1~10으로 변환하라.
+3. 모두 고르시오 / 복수 정답 문항(예: ①, ③ 또는 2, 5, 8)은 answer를 정렬된 정수 배열(예: [1, 3])로 넣고 multiSelect: true를 함께 기록하라. 특정 문항만 선지 수가 다르면(예: 기본 5지선다인데 해당 문항만 10지선다) 그 문항 객체에 numChoices: 10을 기록하라.
+4. 문항 번호(num)는 1부터 시작하는 정수로 추출하라. 표가 가로/세로 다단(예: 1~15, 16~30, 31~45)으로 나뉘어 있어도 문항 번호와 정답이 1칸도 밀리지 않도록 정확히 매칭하라.
+5. 서술형·단답형·주관식 문항(객관식 1~10번 선택지가 아닌 문항)은 questions에 넣지 말고 subjectiveQuestions 배열에 문항 번호만 기록하라.
+6. 배점(예: 2점, 3점, 3.2점, 4.1점 등)이 적혀 있으면 points에 숫자(소수 가능)로 넣어라. 없으면 null.
+7. 영역(예: 독서, 문학, 문법, 화법과 작문, 언어와 매체 등)이 구분되어 있으면 category에 간결하게 넣어라. 없으면 null.
+8. PDF 해설지인 경우 각 문항의 해설이 시작되는 PDF 페이지 번호(1부터 시작)를 알 수 있으면 page에 정수로 넣어라.
+9. 절대 추측하거나 지어내지 마라. 글자가 흐리거나 오타가 의심되면 warnings 배열에 문항 번호와 이유를 적어라.
+10. 시험 정답표나 해설지가 전혀 아닌 문서라면 {"error": "문서에서 시험 정답표를 찾을 수 없습니다."}만 반환하라.
 
 반드시 아래 JSON 스키마만 출력하라 (마크다운 코드블록·설명 텍스트 금지):
 {
@@ -371,7 +420,8 @@ ${hintLines.join('\n')}
   "numChoices": 5,
   "maxScore": 100,
   "questions": [
-    { "num": 1, "answer": 3, "points": 3.5, "page": 1, "category": "문학", "explanation": null }
+    { "num": 1, "answer": 3, "points": 3.5, "page": 1, "category": "문학", "explanation": null },
+    { "num": 12, "answer": [1, 4, 8], "multiSelect": true, "numChoices": 10, "points": 4, "page": 3, "category": "문법", "explanation": null }
   ],
   "subjectiveQuestions": [25, 26],
   "warnings": []

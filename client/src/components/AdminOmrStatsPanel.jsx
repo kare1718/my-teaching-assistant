@@ -2,8 +2,13 @@ import { useState } from 'react';
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell, Legend,
 } from 'recharts';
+import {
+  CHOICE_SYMBOLS,
+  clampChoiceCount,
+  toChoiceArray,
+  formatChoiceLabel,
+} from '../lib/omrChoices';
 
-const CHOICE_SYMBOLS = ['', '①', '②', '③', '④', '⑤'];
 const FONT_D = "var(--font-display, 'Paperlogy', 'KoPub Dotum', sans-serif)";
 const FONT_B = "var(--font-body, 'KoPub Dotum', 'Paperlogy', sans-serif)";
 
@@ -60,7 +65,8 @@ export default function AdminOmrStatsPanel({ statsData, examName = '시험', fil
   const totalRespondents = statsData.totalRespondents ?? statsData.totalSubmissions ?? 0;
   const topWrong = Array.isArray(statsData.topWrongQuestions) ? statsData.topWrongQuestions : [];
   const categorySummary = Array.isArray(statsData.categorySummary) ? statsData.categorySummary : [];
-  const numChoices = Number(statsData.choiceCount) || 5;
+  const numChoices = clampChoiceCount(statsData.choiceCount || 5);
+  const maxChoicesInExam = Math.max(numChoices, ...stats.map(st => clampChoiceCount(st.choiceCount || numChoices)));
 
   const handleExportExcel = async () => {
     setExporting(true);
@@ -73,17 +79,17 @@ export default function AdminOmrStatsPanel({ statsData, examName = '시험', fil
         const row = {
           '문항': `${st.questionNum}번`,
           '영역': st.category || '-',
-          '정답': CHOICE_SYMBOLS[Number(st.correctAnswer)] || st.correctAnswer,
+          '정답': formatChoiceLabel(st.correctAnswer),
           '1차 정답률(%)': st.firstCorrectRate,
           '최종 정답률(%)': st.latestCorrectRate,
           '오답 교정률(%)': st.correctionRate !== null && st.correctionRate !== undefined ? st.correctionRate : '-',
           '최다 오답 선지': topW ? `${CHOICE_SYMBOLS[topW.choice] || topW.choice} (${topW.rate}%)` : '-',
           '변별도': st.discrimination !== null && st.discrimination !== undefined ? st.discrimination : '-',
         };
-        for (let c = 1; c <= numChoices; c++) {
-          row[`${CHOICE_SYMBOLS[c] || c}(%)`] = cRates[String(c)] ?? 0;
+        for (let c = 1; c <= maxChoicesInExam; c++) {
+          row[`${CHOICE_SYMBOLS[c] || c}(%)`] = cRates[String(c)] ?? '-';
         }
-        row['오답 학생'] = wrongList.map(w => `${w.name}(${w.choice ? (CHOICE_SYMBOLS[w.choice] || w.choice) : '미기입'})`).join(', ');
+        row['오답 학생'] = wrongList.map(w => `${w.name}(${w.choice ? formatChoiceLabel(w.choice, true) : '미기입'})`).join(', ');
         return row;
       });
       const ws = XLSX.utils.json_to_sheet(rows);
@@ -232,7 +238,7 @@ export default function AdminOmrStatsPanel({ statsData, examName = '시험', fil
                         </span>
                       </div>
                       <div style={{ fontFamily: FONT_D, fontSize: 11.5, color: P.text }}>
-                        정답 <strong>{CHOICE_SYMBOLS[Number(q.correctAnswer)] || q.correctAnswer}</strong>
+                        정답 <strong>{formatChoiceLabel(q.correctAnswer, true)}</strong>
                         {q.firstTopWrongChoice && (
                           <span style={{ color: P.brickText, marginLeft: 6 }}>
                             최다 오답 {CHOICE_SYMBOLS[q.firstTopWrongChoice.choice] || q.firstTopWrongChoice.choice} ({q.firstTopWrongChoice.rate}%)
@@ -338,6 +344,8 @@ export default function AdminOmrStatsPanel({ statsData, examName = '시험', fil
                   <tbody>
                     {stats.map(st => {
                       const isExp = expandedQ === st.questionNum;
+                      const qChoices = clampChoiceCount(st.choiceCount || numChoices);
+                      const correctSet = new Set(toChoiceArray(st.correctAnswer, qChoices));
                       const cRates = basis === 'latest' ? (st.latestChoiceRates || {}) : (st.firstChoiceRates || {});
                       const wrongList = basis === 'latest' ? (st.wrongStudentsLatest || []) : (st.wrongStudentsFirst || []);
                       const topWrongChoice = basis === 'latest' ? st.latestTopWrongChoice?.choice : st.firstTopWrongChoice?.choice;
@@ -347,7 +355,7 @@ export default function AdminOmrStatsPanel({ statsData, examName = '시험', fil
                           <td colSpan={8} style={{ padding: 0 }}>
                             <div style={{
                               display: 'grid',
-                              gridTemplateColumns: '54px 44px 52px 52px 54px minmax(180px, 1fr) 54px 78px',
+                              gridTemplateColumns: '54px 54px 52px 52px 54px minmax(180px, 1fr) 54px 78px',
                               alignItems: 'center',
                               background: isExp ? P.headerBg : P.white,
                             }}>
@@ -355,8 +363,8 @@ export default function AdminOmrStatsPanel({ statsData, examName = '시험', fil
                                 {String(st.questionNum).padStart(2, '0')}
                                 {st.category && <div style={{ fontSize: 9.5, fontWeight: 500, color: P.muted }}>{st.category}</div>}
                               </div>
-                              <div style={{ padding: '7px 6px', textAlign: 'center', fontFamily: FONT_D, fontWeight: 700, color: P.navy }}>
-                                {CHOICE_SYMBOLS[Number(st.correctAnswer)] || st.correctAnswer}
+                              <div style={{ padding: '7px 4px', textAlign: 'center', fontFamily: FONT_D, fontWeight: 700, color: P.navy, fontSize: Array.isArray(st.correctAnswer) && st.correctAnswer.length > 1 ? 10.5 : 11.5 }}>
+                                {formatChoiceLabel(st.correctAnswer, true)}
                               </div>
                               <div style={{ padding: '7px 6px', textAlign: 'center', fontFamily: FONT_D, fontWeight: 700, color: rateColor(st.firstCorrectRate), fontVariantNumeric: 'tabular-nums' }}>
                                 {st.firstCorrectRate}%
@@ -368,9 +376,9 @@ export default function AdminOmrStatsPanel({ statsData, examName = '시험', fil
                                 {st.correctionRate !== null && st.correctionRate !== undefined ? `${st.correctionRate}%` : '-'}
                               </div>
                               <div style={{ padding: '7px 8px', display: 'flex', gap: 5, flexWrap: 'wrap', fontFamily: FONT_D, fontSize: 11 }}>
-                                {Array.from({ length: numChoices }, (_, i) => i + 1).map(c => {
+                                {Array.from({ length: qChoices }, (_, i) => i + 1).map(c => {
                                   const r = cRates[String(c)] ?? 0;
-                                  const isAns = String(c) === String(st.correctAnswer);
+                                  const isAns = correctSet.has(c);
                                   const isTopW = topWrongChoice === c && !isAns;
                                   return (
                                     <span key={c} style={{
@@ -428,7 +436,7 @@ export default function AdminOmrStatsPanel({ statsData, examName = '시험', fil
                                   }}>
                                     {w.name}
                                     <span style={{ color: P.brickText, fontWeight: 700, marginLeft: 4 }}>
-                                      {w.choice ? (CHOICE_SYMBOLS[Number(w.choice)] || w.choice) : '미기입'}
+                                      {w.choice ? formatChoiceLabel(w.choice, true) : '미기입'}
                                     </span>
                                   </span>
                                 ))}
