@@ -1,8 +1,29 @@
 const express = require('express');
+const multer = require('multer');
 const { runQuery, runInsert, getOne, getAll } = require('../db/database');
 const { authenticateToken, isStaffUser, requireStaff, requireAdmin } = require('../middleware/auth');
 const { addEvent } = require('../services/timeline');
 const { logAction } = require('../services/audit');
+const {
+  MAX_FILE_BYTES,
+  fetchGoogleDrivePdfBuffer,
+  parseAnswerKeyFromFile,
+} = require('../services/omrPdfParser');
+
+const answerKeyUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_FILE_BYTES },
+  fileFilter: (req, file, cb) => {
+    const mime = String(file.mimetype || '').toLowerCase();
+    const name = String(file.originalname || '').toLowerCase();
+    const ok =
+      mime === 'application/pdf' ||
+      mime.startsWith('image/') ||
+      /\.(pdf|png|jpe?g|webp)$/i.test(name);
+    if (ok) cb(null, true);
+    else cb(new Error('PDF 또는 이미지 파일(PNG, JPG, WebP)만 업로드할 수 있습니다.'), false);
+  },
+});
 
 const router = express.Router();
 
@@ -238,7 +259,7 @@ router.get('/my-scores', authenticateToken, async (req, res) => {
 
   // 관리자/조교/선생님이 특정 학생 성적 조회
   let targetStudentId;
-  if (studentId && (['admin', 'assistant'].includes(req.user.role) || ['조교', '선생님'].includes(req.user.school))) {
+  if (studentId && isStaffUser(req.user)) {
     targetStudentId = parseInt(studentId);
   } else {
     const student = await getOne('SELECT id FROM students WHERE user_id = ? AND academy_id = ?', [req.user.id, req.academyId]);
@@ -363,17 +384,80 @@ function getActorRole(user) {
   return 'student';
 }
 
-// 정답키 파싱 (프론트 형식 or 배열 형식 모두 지원)
+const MIN_CHOICE_COUNT = 3;
+const MAX_CHOICE_COUNT = 10;
+const SERVER_CIRCLED_MAP = {
+  '①': 1, '②': 2, '③': 3, '④': 4, '⑤': 5,
+  '⑥': 6, '⑦': 7, '⑧': 8, '⑨': 9, '⑩': 10,
+};
+
+function clampChoiceCount(val, fallback = 5) {
+  const n = parseInt(val, 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(MIN_CHOICE_COUNT, Math.min(MAX_CHOICE_COUNT, n));
+}
+
+// 단일/복수 답안을 정렬된 고유 정수 배열 [1..10]으로 변환
+function toChoiceArray(val, maxChoices = MAX_CHOICE_COUNT) {
+  if (val === null || val === undefined || val === '') return [];
+  const cap = clampChoiceCount(maxChoices, MAX_CHOICE_COUNT);
+  const rawItems = Array.isArray(val)
+    ? val
+    : typeof val === 'number'
+      ? [val]
+      : String(val).match(/10|[1-9]|[①②③④⑤⑥⑦⑧⑨⑩]/g) || [];
+  const set = new Set();
+  for (const item of rawItems) {
+    const mapped = typeof item === 'string' && SERVER_CIRCLED_MAP[item] !== undefined
+      ? SERVER_CIRCLED_MAP[item]
+      : parseInt(item, 10);
+    if (Number.isInteger(mapped) && mapped >= 1 && mapped <= cap) {
+      set.add(mapped);
+    }
+  }
+  return Array.from(set).sort((a, b) => a - b);
+}
+
+// 단일 선택이면 정수, 복수 선택("모두 고르시오")이면 정렬된 정수 배열 반환
+function normalizeAnswerValue(val, maxChoices = MAX_CHOICE_COUNT) {
+  const arr = toChoiceArray(val, maxChoices);
+  if (arr.length === 0) return null;
+  return arr.length === 1 ? arr[0] : arr;
+}
+
+// 단일·복수 정답 완전 일치 비교
+function areAnswersEqual(studentVal, correctVal) {
+  const a = toChoiceArray(studentVal);
+  const b = toChoiceArray(correctVal);
+  if (a.length === 0 || b.length === 0 || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+// 정답키 파싱 (프론트 형식 or 배열 형식 모두 지원, 3~10지선다 + 복수정답)
 function parseAnswerKey(rawKey) {
   if (!rawKey) return { numQuestions: 0, numChoices: 5, questions: [], scoringType: 'equal' };
   const key = typeof rawKey === 'string' ? JSON.parse(rawKey) : rawKey;
-  // 프론트 형식: {numQuestions, questions: [{num, answer, points?}], scoringType, ...}
+  // 프론트 형식: {numQuestions, numChoices, questions: [{num, answer, points?, numChoices?, multiSelect?}], scoringType, ...}
   if (key && key.questions && Array.isArray(key.questions)) {
+    const baseChoices = clampChoiceCount(key.numChoices || 5);
     return {
       ...key,
       numQuestions: key.numQuestions || key.questions.length,
-      numChoices: key.numChoices || 5,
+      numChoices: baseChoices,
       scoringType: key.scoringType || 'equal',
+      questions: key.questions.map(q => {
+        const qChoices = clampChoiceCount(q.numChoices || baseChoices);
+        const normAns = normalizeAnswerValue(q.answer, qChoices);
+        return {
+          ...q,
+          answer: normAns !== null ? normAns : q.answer,
+          numChoices: q.numChoices ? qChoices : undefined,
+          multiSelect: Boolean(q.multiSelect || (Array.isArray(normAns) && normAns.length > 1)),
+        };
+      }),
     };
   }
   // 배열 형식: ["1","2","3",...]
@@ -381,14 +465,18 @@ function parseAnswerKey(rawKey) {
     return {
       numQuestions: key.length,
       numChoices: 5,
-      questions: key.map((ans, idx) => ({ num: idx + 1, answer: Number(ans) || ans })),
+      questions: key.map((ans, idx) => ({
+        num: idx + 1,
+        answer: normalizeAnswerValue(ans) ?? ans,
+        multiSelect: Array.isArray(ans) && ans.length > 1,
+      })),
       scoringType: 'equal'
     };
   }
   return { numQuestions: 0, numChoices: 5, questions: [], scoringType: 'equal' };
 }
 
-// 학생 답안을 { [questionNum]: answer } 맵으로 정규화
+// 학생 답안을 { [questionNum]: answer(정수 또는 복수 정수 배열) } 맵으로 정규화
 function normalizeAnswerMap(rawAnswers) {
   if (!rawAnswers) return {};
   let parsed = rawAnswers;
@@ -399,18 +487,17 @@ function normalizeAnswerMap(rawAnswers) {
   if (Array.isArray(parsed)) {
     parsed.forEach((a, idx) => {
       if (a && typeof a === 'object' && a.num !== undefined) {
-        if (a.answer !== undefined && a.answer !== '' && a.answer !== null) {
-          ansMap[Number(a.num)] = Number(a.answer) || a.answer;
-        }
-      } else if (a !== undefined && a !== '' && a !== null) {
-        ansMap[idx + 1] = Number(a) || a;
+        const val = normalizeAnswerValue(a.answer);
+        if (val !== null) ansMap[Number(a.num)] = val;
+      } else {
+        const val = normalizeAnswerValue(a);
+        if (val !== null) ansMap[idx + 1] = val;
       }
     });
   } else if (parsed && typeof parsed === 'object') {
     Object.entries(parsed).forEach(([k, v]) => {
-      if (v !== undefined && v !== '' && v !== null) {
-        ansMap[Number(k)] = Number(v) || v;
-      }
+      const val = normalizeAnswerValue(v);
+      if (val !== null) ansMap[Number(k)] = val;
     });
   }
   return ansMap;
@@ -421,8 +508,9 @@ function serializeAnswersArray(ansMap, numQuestions) {
   const arr = [];
   const maxQ = numQuestions || Math.max(0, ...Object.keys(ansMap).map(Number));
   for (let i = 1; i <= maxQ; i++) {
-    if (ansMap[i] !== undefined && ansMap[i] !== '' && ansMap[i] !== null) {
-      arr.push({ num: i, answer: Number(ansMap[i]) || ansMap[i] });
+    const val = normalizeAnswerValue(ansMap[i]);
+    if (val !== null) {
+      arr.push({ num: i, answer: val });
     }
   }
   return arr;
@@ -456,10 +544,11 @@ function extractExplanationFile(parsedKey) {
   };
 }
 
-// 자동 채점 함수
+// 자동 채점 함수 (단일·복수정답 + 최대 10지선다 지원)
 function gradeAnswers(studentAnswers, parsedKey, pointConfig, maxScore) {
   const questions = parsedKey.questions || [];
   const numQ = parsedKey.numQuestions || questions.length;
+  const baseChoices = clampChoiceCount(parsedKey.numChoices || 5);
   let correctCount = 0;
   let totalScore = 0;
   const results = [];
@@ -474,8 +563,10 @@ function gradeAnswers(studentAnswers, parsedKey, pointConfig, maxScore) {
   }
 
   questions.forEach(q => {
+    const qChoices = clampChoiceCount(q.numChoices || baseChoices);
+    const isMulti = Boolean(q.multiSelect || (Array.isArray(q.answer) && q.answer.length > 1));
     const studentAns = ansMap[q.num];
-    const isCorrect = studentAns !== undefined && studentAns !== '' && String(studentAns) === String(q.answer);
+    const isCorrect = areAnswersEqual(studentAns, q.answer);
     if (isCorrect) correctCount++;
 
     let qPoint = equalPoints;
@@ -500,6 +591,8 @@ function gradeAnswers(studentAnswers, parsedKey, pointConfig, maxScore) {
       student: studentAns !== undefined ? studentAns : '',
       correct: q.answer,
       isCorrect,
+      numChoices: qChoices,
+      multiSelect: isMulti,
       points: Math.round(earnedPoints * 100) / 100,
       maxPoints: Math.round(qPoint * 100) / 100,
       explanation: rawExplanation,
@@ -585,6 +678,9 @@ function computeOmrSessionStatus(keyRow, subRow, parsedKey) {
     canRevealAnswers = attemptCount >= 1;
   } else if (revealAnswersPolicy === 'after_final') {
     canRevealAnswers = isFinalized && attemptCount >= 1;
+  } else if (revealAnswersPolicy === 'correct_only') {
+    // 맞힌 문항만 개별 공개, 시험 전체 해설지 파일은 만점(전 문항 정답) 시에만 공개
+    canRevealAnswers = Boolean(isPerfect) && attemptCount >= 1;
   } else {
     canRevealAnswers = false;
   }
@@ -609,6 +705,15 @@ function computeOmrSessionStatus(keyRow, subRow, parsedKey) {
   };
 }
 
+// 문항별 정답·해설·선지 분포 공개 여부 판별
+// - 'correct_only': 맞힌 문항은 즉시 공개, 틀린 문항은 맞힐 때까지 비공개
+function canRevealQuestion(isCorrect, revealAnswersPolicy, examCanReveal, isStaff = false) {
+  if (isStaff) return true;
+  if (examCanReveal) return true;
+  if (revealAnswersPolicy === 'correct_only') return Boolean(isCorrect);
+  return false;
+}
+
 // ── 문항별 정답률 · 선지별 선택률 · 변별도 집계 엔진 및 캐시 ──
 const examStatsCache = new Map(); // key -> { ts, data }
 const EXAM_STATS_TTL_MS = 30_000;
@@ -630,12 +735,14 @@ function getDifficultyTier(rate) {
 function buildChoiceDistribution(countsObj, totalCount, numChoices, correctAnswer) {
   const rates = {};
   let topWrongChoice = null;
-  for (let c = 1; c <= numChoices; c++) {
+  const correctSet = new Set(toChoiceArray(correctAnswer, numChoices).map(String));
+  const cap = clampChoiceCount(numChoices, 5);
+  for (let c = 1; c <= cap; c++) {
     const k = String(c);
     const cnt = countsObj[k] || 0;
     const rate = totalCount > 0 ? Math.round((cnt / totalCount) * 100) : 0;
     rates[k] = rate;
-    if (String(c) !== String(correctAnswer) && cnt > 0) {
+    if (!correctSet.has(k) && cnt > 0) {
       if (!topWrongChoice || cnt > topWrongChoice.count) {
         topWrongChoice = { choice: c, count: cnt, rate };
       }
@@ -647,7 +754,7 @@ function buildChoiceDistribution(countsObj, totalCount, numChoices, correctAnswe
 // 순수 집계 함수 (테스트 가능: student_answers JOIN rows 입력 -> 문항별 1차/최종 정답률·교정률·선지 분포·변별도·TOP5 오답 산출)
 function computeQuestionStatsFromRows(rows, parsedKey, choiceCount = 5, includeStudentNames = false) {
   const questions = parsedKey?.questions || [];
-  const numChoices = Number(choiceCount) || parsedKey?.numChoices || 5;
+  const baseChoices = clampChoiceCount(choiceCount || parsedKey?.numChoices || 5);
   const totalRespondents = rows.length;
 
   const normalizedRows = rows.map(row => ({
@@ -681,7 +788,8 @@ function computeQuestionStatsFromRows(rows, parsedKey, choiceCount = 5, includeS
 
   const categoryAgg = {};
   const stats = questions.map(q => {
-    const correctStr = String(q.answer);
+    const qChoices = clampChoiceCount(q.numChoices || baseChoices);
+    const isMulti = Boolean(q.multiSelect || (Array.isArray(q.answer) && q.answer.length > 1));
     const category = typeof q.category === 'string' ? q.category.trim() : '';
 
     let firstCorrectCount = 0;
@@ -694,11 +802,11 @@ function computeQuestionStatsFromRows(rows, parsedKey, choiceCount = 5, includeS
     const wrongStudentsLatest = [];
 
     for (const r of normalizedRows) {
-      const fAns = r.firstMap[q.num] !== undefined ? String(r.firstMap[q.num]) : '';
-      const lAns = r.latestMap[q.num] !== undefined ? String(r.latestMap[q.num]) : '';
+      const fVal = r.firstMap[q.num];
+      const lVal = r.latestMap[q.num];
 
-      const fOk = fAns !== '' && fAns === correctStr;
-      const lOk = lAns !== '' && lAns === correctStr;
+      const fOk = areAnswersEqual(fVal, q.answer);
+      const lOk = areAnswersEqual(lVal, q.answer);
 
       if (fOk) firstCorrectCount++;
       else {
@@ -710,7 +818,7 @@ function computeQuestionStatsFromRows(rows, parsedKey, choiceCount = 5, includeS
             name: r.name,
             school: r.school,
             grade: r.grade,
-            choice: fAns ? Number(fAns) || fAns : null,
+            choice: fVal !== undefined && fVal !== null && fVal !== '' ? fVal : null,
           });
         }
       }
@@ -722,25 +830,31 @@ function computeQuestionStatsFromRows(rows, parsedKey, choiceCount = 5, includeS
           name: r.name,
           school: r.school,
           grade: r.grade,
-          choice: lAns ? Number(lAns) || lAns : null,
+          choice: lVal !== undefined && lVal !== null && lVal !== '' ? lVal : null,
         });
       }
 
-      if (fAns) firstChoiceCounts[fAns] = (firstChoiceCounts[fAns] || 0) + 1;
-      if (lAns) latestChoiceCounts[lAns] = (latestChoiceCounts[lAns] || 0) + 1;
+      toChoiceArray(fVal, qChoices).forEach(c => {
+        const k = String(c);
+        firstChoiceCounts[k] = (firstChoiceCounts[k] || 0) + 1;
+      });
+      toChoiceArray(lVal, qChoices).forEach(c => {
+        const k = String(c);
+        latestChoiceCounts[k] = (latestChoiceCounts[k] || 0) + 1;
+      });
     }
 
     const firstCorrectRate = totalRespondents > 0 ? Math.round((firstCorrectCount / totalRespondents) * 100) : 0;
     const latestCorrectRate = totalRespondents > 0 ? Math.round((latestCorrectCount / totalRespondents) * 100) : 0;
     const correctionRate = firstWrongCount > 0 ? Math.round((correctedOnRetryCount / firstWrongCount) * 100) : null;
 
-    const firstDist = buildChoiceDistribution(firstChoiceCounts, totalRespondents, numChoices, q.answer);
-    const latestDist = buildChoiceDistribution(latestChoiceCounts, totalRespondents, numChoices, q.answer);
+    const firstDist = buildChoiceDistribution(firstChoiceCounts, totalRespondents, qChoices, q.answer);
+    const latestDist = buildChoiceDistribution(latestChoiceCounts, totalRespondents, qChoices, q.answer);
 
     let discrimination = null;
     if (topGroup.length > 0 && bottomGroup.length > 0) {
-      const topCorrect = topGroup.filter(r => String(r.firstMap[q.num] ?? '') === correctStr).length;
-      const bottomCorrect = bottomGroup.filter(r => String(r.firstMap[q.num] ?? '') === correctStr).length;
+      const topCorrect = topGroup.filter(r => areAnswersEqual(r.firstMap[q.num], q.answer)).length;
+      const bottomCorrect = bottomGroup.filter(r => areAnswersEqual(r.firstMap[q.num], q.answer)).length;
       const diff = (topCorrect / topGroup.length) - (bottomCorrect / bottomGroup.length);
       discrimination = Math.round(diff * 100) / 100;
     }
@@ -758,6 +872,8 @@ function computeQuestionStatsFromRows(rows, parsedKey, choiceCount = 5, includeS
     return {
       questionNum: q.num,
       correctAnswer: q.answer,
+      choiceCount: qChoices,
+      multiSelect: isMulti,
       category,
       totalSubmissions: totalRespondents,
       // 기본 correctRate는 1차 기준(실제 시험 난이도)으로 유지하고 최종 기준도 함께 제공
@@ -848,9 +964,10 @@ async function computeExamQuestionStats(examId, academyId, keyRow, parsedKey, op
   return computed;
 }
 
-// 학생 응답용 정답률·선지 분포 마스킹 (재제출 전 선지별 선택률 절대 유출 금지 + 최소 표본 인원 보호)
+// 학생 응답용 정답률·선지 분포 마스킹 (재제출 전/미정답 문항 선지별 선택률 절대 유출 금지 + 최소 표본 인원 보호)
 function buildStudentQuestionStats(statsResult, keyRow, canRevealAnswers, isStaff = false) {
   const revealPolicy = keyRow?.stats_reveal_policy || 'after_final';
+  const revealAnswersPolicy = keyRow?.reveal_answers_policy || 'after_final';
   const basis = keyRow?.stats_basis === 'latest' ? 'latest' : 'first';
   const minSample = keyRow?.min_stats_sample !== undefined && keyRow?.min_stats_sample !== null
     ? Math.max(0, Number(keyRow.min_stats_sample))
@@ -875,9 +992,11 @@ function buildStudentQuestionStats(statsResult, keyRow, canRevealAnswers, isStaf
 
   const totalRespondents = statsResult?.totalRespondents || 0;
   const isReady = isStaff ? totalRespondents > 0 : totalRespondents >= minSample;
-  const canShowRate = isReady && (isStaff || revealPolicy === 'rate_only_first' || canRevealAnswers);
-  // 베끼기 방지: 선지별 선택률과 최다 오답 선지는 최종 정답 공개(canRevealAnswers=true) 이후에만 내려줌
+  const isCorrectOnly = revealAnswersPolicy === 'correct_only';
+  const canShowRate = isReady && (isStaff || revealPolicy === 'rate_only_first' || canRevealAnswers || isCorrectOnly);
+  // 베끼기 방지: 선지별 선택률과 최다 오답 선지는 정답 공개 가능 시점(전체 공개 또는 correct_only에서 맞힌 문항)에만 내려줌
   const canShowChoiceRates = isReady && (isStaff || canRevealAnswers);
+  const canShowChoiceRatesPerCorrect = isReady && isCorrectOnly;
 
   const byQuestion = {};
   (statsResult?.stats || []).forEach(st => {
@@ -889,6 +1008,8 @@ function buildStudentQuestionStats(statsResult, keyRow, canRevealAnswers, isStaf
       difficultyTier: canShowRate ? getDifficultyTier(rate) : null,
       choiceRates: canShowChoiceRates ? choiceRates : null,
       topWrongChoice: canShowChoiceRates ? topWrong : null,
+      _choiceRatesIfRevealed: (canShowChoiceRates || canShowChoiceRatesPerCorrect) ? choiceRates : null,
+      _topWrongIfRevealed: (canShowChoiceRates || canShowChoiceRatesPerCorrect) ? topWrong : null,
       category: st.category || '',
     };
   });
@@ -911,6 +1032,62 @@ function buildStudentQuestionStats(statsResult, keyRow, canRevealAnswers, isStaf
   };
 }
 
+// PDF / 이미지 정답표 AI 자동 인식 (파일 업로드 또는 Google Drive 공유 링크 — 관리자·조교 공용)
+router.post('/answer-key/parse-pdf', authenticateToken, requireStaff, (req, res, next) => {
+  const ct = String(req.headers['content-type'] || '').toLowerCase();
+  if (ct.includes('multipart/form-data')) {
+    answerKeyUpload.single('file')(req, res, (err) => {
+      if (err) {
+        const msg = err.code === 'LIMIT_FILE_SIZE'
+          ? '파일 크기는 최대 15MB까지 업로드할 수 있습니다.'
+          : (err.message || '파일 업로드 처리 중 오류가 발생했습니다.');
+        return res.status(400).json({ error: msg });
+      }
+      next();
+    });
+  } else {
+    next();
+  }
+}, async (req, res) => {
+  try {
+    const expectedNumQuestions = req.body?.expectedNumQuestions ? parseInt(req.body.expectedNumQuestions, 10) : null;
+    const expectedNumChoices = req.body?.expectedNumChoices ? parseInt(req.body.expectedNumChoices, 10) : null;
+
+    let buffer = null;
+    let mimeType = '';
+    let sourceLabel = '';
+
+    if (req.file && req.file.buffer) {
+      buffer = req.file.buffer;
+      mimeType = req.file.mimetype;
+      sourceLabel = req.file.originalname || '업로드 파일';
+    } else if (req.body?.url && typeof req.body.url === 'string' && req.body.url.trim()) {
+      const fetched = await fetchGoogleDrivePdfBuffer(req.body.url.trim());
+      buffer = fetched.buffer;
+      mimeType = fetched.mimeType;
+      sourceLabel = 'Google Drive 연동 파일';
+    } else {
+      return res.status(400).json({ error: 'PDF 또는 이미지 파일을 업로드하거나 Google Drive 공유 링크를 입력해 주세요.' });
+    }
+
+    const parsed = await parseAnswerKeyFromFile({
+      buffer,
+      mimeType,
+      expectedNumQuestions,
+      expectedNumChoices,
+    });
+
+    res.json({
+      source: sourceLabel,
+      ...parsed,
+    });
+  } catch (err) {
+    console.error('[OMR PDF Parser] 인식 오류:', err.message);
+    const status = err.statusCode || 400;
+    res.status(status).json({ error: err.message || 'PDF 정답표 자동 인식에 실패했습니다.' });
+  }
+});
+
 // 정답키 등록/수정 (OMR 세부 설정 + 정답률 공개 정책 포함 — 관리자·조교 공용)
 router.post('/exams/:examId/answer-key', authenticateToken, requireStaff, async (req, res) => {
   const examId = parseInt(req.params.examId);
@@ -923,15 +1100,29 @@ router.post('/exams/:examId/answer-key', authenticateToken, requireStaff, async 
 
   if (body.questions && Array.isArray(body.questions)) {
     questionCount = body.numQuestions || body.questions.length;
-    choiceCount = body.numChoices || 5;
-    answerKeyArr = JSON.stringify(body);
+    choiceCount = clampChoiceCount(body.numChoices || 5);
+    const normalizedBody = {
+      ...body,
+      numChoices: choiceCount,
+      questions: body.questions.map(q => {
+        const qChoices = clampChoiceCount(q.numChoices || choiceCount);
+        const normAns = normalizeAnswerValue(q.answer, qChoices);
+        return {
+          ...q,
+          answer: normAns !== null ? normAns : q.answer,
+          ...(q.numChoices && clampChoiceCount(q.numChoices) !== choiceCount ? { numChoices: qChoices } : {}),
+          ...(q.multiSelect || (Array.isArray(normAns) && normAns.length > 1) ? { multiSelect: true } : {}),
+        };
+      }),
+    };
+    answerKeyArr = JSON.stringify(normalizedBody);
     pointConfigStr = body.scoringType === 'individual' ? JSON.stringify({
       default: body.defaultPoints || 5,
       custom: Object.fromEntries(body.questions.filter(q => q.points !== undefined).map(q => [String(q.num), q.points]))
     }) : 'equal';
   } else if (body.questionCount && body.answerKey) {
     questionCount = body.questionCount;
-    choiceCount = body.choiceCount || 5;
+    choiceCount = clampChoiceCount(body.choiceCount || 5);
     answerKeyArr = JSON.stringify(body.answerKey);
     pointConfigStr = body.pointConfig && body.pointConfig !== 'equal'
       ? (typeof body.pointConfig === 'string' ? body.pointConfig : JSON.stringify(body.pointConfig))
@@ -950,7 +1141,7 @@ router.post('/exams/:examId/answer-key', authenticateToken, requireStaff, async 
     ? Math.max(0, parseInt(body.maxAttempts))
     : 2;
   const resubmitMode = ['wrong_only', 'all'].includes(body.resubmitMode) ? body.resubmitMode : 'wrong_only';
-  const revealAnswersPolicy = ['after_final', 'immediate', 'never'].includes(body.revealAnswersPolicy)
+  const revealAnswersPolicy = ['after_final', 'immediate', 'correct_only', 'never'].includes(body.revealAnswersPolicy)
     ? body.revealAnswersPolicy
     : 'after_final';
   const statsRevealPolicy = ['after_final', 'rate_only_first', 'off'].includes(body.statsRevealPolicy)
@@ -1102,12 +1293,15 @@ router.get('/student/omr-exams', authenticateToken, async (req, res) => {
     const numQ = Number(row.question_count) || parsedKey.numQuestions || 0;
     const equalPoints = numQ > 0 ? Math.round((effMaxScore / numQ) * 100) / 100 : 0;
 
-    // 정답 번호(answer)는 절대 내려주지 않고 문항 번호와 배점만 전달
+    // 정답 번호(answer)는 절대 내려주지 않고 문항 번호·배점·선지수·복수선택 여부만 전달
+    const defaultChoices = clampChoiceCount(row.choice_count || parsedKey.numChoices || 5);
     const questionMeta = (parsedKey.questions || []).map(q => ({
       num: q.num,
       points: parsedKey.scoringType === 'individual' && q.points !== undefined
         ? Number(q.points)
         : equalPoints,
+      numChoices: clampChoiceCount(q.numChoices || defaultChoices),
+      multiSelect: Boolean(q.multiSelect || (Array.isArray(q.answer) && q.answer.length > 1)),
     }));
 
     // 직전 제출이 있는 경우 맞힌 문항(잠금 대상), 틀린 문항, 그리고 마스킹된 문항별 정답률 계산
@@ -1133,23 +1327,27 @@ router.get('/student/omr-exams', authenticateToken, async (req, res) => {
       });
       lastGradedResults = graded.results.map(r => {
         const qStat = studentStats.byQuestion[r.questionNum] || {};
+        const qCanReveal = canRevealQuestion(r.isCorrect, statusInfo.revealAnswersPolicy, statusInfo.canRevealAnswers, isStaff);
         return {
           questionNum: r.questionNum,
           student: r.student,
           firstStudent: firstMap[r.questionNum] !== undefined ? firstMap[r.questionNum] : r.student,
-          correct: statusInfo.canRevealAnswers ? r.correct : null,
+          canReveal: qCanReveal,
+          correct: qCanReveal ? r.correct : null,
           isCorrect: r.isCorrect,
+          numChoices: r.numChoices,
+          multiSelect: r.multiSelect,
           points: r.points,
           maxPoints: r.maxPoints,
-          explanation: statusInfo.canRevealAnswers ? r.explanation : null,
-          explanationPage: statusInfo.canRevealAnswers ? r.explanationPage : null,
-          explanationUrl: statusInfo.canRevealAnswers ? r.explanationUrl : null,
+          explanation: qCanReveal ? r.explanation : null,
+          explanationPage: qCanReveal ? r.explanationPage : null,
+          explanationUrl: qCanReveal ? r.explanationUrl : null,
           category: r.category || qStat.category || '',
           hasExplanation: Boolean(r.hasExplanation),
           correctRate: qStat.correctRate ?? null,
           difficultyTier: qStat.difficultyTier ?? null,
-          choiceRates: qStat.choiceRates ?? null,
-          topWrongChoice: qStat.topWrongChoice ?? null,
+          choiceRates: qCanReveal ? (qStat._choiceRatesIfRevealed ?? qStat.choiceRates ?? null) : null,
+          topWrongChoice: qCanReveal ? (qStat._topWrongIfRevealed ?? qStat.topWrongChoice ?? null) : null,
         };
       });
     }
@@ -1164,7 +1362,7 @@ router.get('/student/omr-exams', authenticateToken, async (req, res) => {
       grade: row.grade,
       maxScore: effMaxScore,
       questionCount: numQ,
-      choiceCount: Number(row.choice_count) || parsedKey.numChoices || 5,
+      choiceCount: defaultChoices,
       scoringType: parsedKey.scoringType || 'equal',
       studentOmrEnabled: Boolean(row.student_omr_enabled),
       questionMeta,
@@ -1483,19 +1681,21 @@ router.post('/exams/:examId/submit-answers', authenticateToken, async (req, res)
 
   const maskedResults = graded.results.map(r => {
     const qStat = studentStats.byQuestion[r.questionNum] || {};
+    const qCanReveal = canRevealQuestion(r.isCorrect, postStatus.revealAnswersPolicy, revealNow, isStaff);
     return {
       ...r,
       firstStudent: firstMap[r.questionNum] !== undefined ? firstMap[r.questionNum] : r.student,
-      correct: revealNow ? r.correct : null,
-      explanation: revealNow ? r.explanation : null,
-      explanationPage: revealNow ? r.explanationPage : null,
-      explanationUrl: revealNow ? r.explanationUrl : null,
+      canReveal: qCanReveal,
+      correct: qCanReveal ? r.correct : null,
+      explanation: qCanReveal ? r.explanation : null,
+      explanationPage: qCanReveal ? r.explanationPage : null,
+      explanationUrl: qCanReveal ? r.explanationUrl : null,
       category: r.category || qStat.category || '',
       hasExplanation: Boolean(r.hasExplanation),
       correctRate: qStat.correctRate ?? null,
       difficultyTier: qStat.difficultyTier ?? null,
-      choiceRates: qStat.choiceRates ?? null,
-      topWrongChoice: qStat.topWrongChoice ?? null,
+      choiceRates: qCanReveal ? (qStat._choiceRatesIfRevealed ?? qStat.choiceRates ?? null) : null,
+      topWrongChoice: qCanReveal ? (qStat._topWrongIfRevealed ?? qStat.topWrongChoice ?? null) : null,
     };
   });
 
@@ -1509,9 +1709,12 @@ router.post('/exams/:examId/submit-answers', authenticateToken, async (req, res)
     correctCount: graded.correctCount,
     firstCorrectCount: firstCorrectVal,
     totalQuestions: graded.totalQuestions,
+    questionCount: graded.totalQuestions,
+    choiceCount: clampChoiceCount(key.choice_count || parsedKey.numChoices || 5),
     attemptCount: nextAttemptCount,
     maxAttempts: postStatus.maxAttempts,
     isFinalized: postStatus.isFinalized,
+    revealAnswersPolicy: postStatus.revealAnswersPolicy,
     canRevealAnswers: revealNow,
     explanationFile: revealNow ? explanationFile : null,
     hasExplanationFile: Boolean(explanationFile?.url),
@@ -1697,6 +1900,11 @@ router.post('/exams/:examId/finalize-submission', authenticateToken, async (req,
   const examId = parseInt(req.params.examId);
   const student = await getOne('SELECT id FROM students WHERE user_id = ? AND academy_id = ?', [req.user.id, req.academyId]);
   if (!student) return res.status(404).json({ error: '학생 정보를 찾을 수 없습니다.' });
+
+  const key = await getOne('SELECT reveal_answers_policy FROM exam_answer_keys WHERE exam_id = ? AND academy_id = ?', [examId, req.academyId]);
+  if (key?.reveal_answers_policy === 'correct_only') {
+    return res.status(400).json({ error: '틀린 문항은 맞힐 때까지 정답과 해설이 공개되지 않는 시험입니다. 오답 재도전으로 다시 풀어 주세요.' });
+  }
 
   const sub = await getOne('SELECT * FROM student_answers WHERE exam_id = ? AND student_id = ? AND academy_id = ?', [examId, student.id, req.academyId]);
   if (!sub || !sub.answers) return res.status(400).json({ error: '제출된 답안이 없습니다.' });
@@ -1910,24 +2118,28 @@ router.get('/exams/:examId/my-submission', authenticateToken, async (req, res) =
 
   const results = latestGraded.results.map(r => {
     const qStat = studentStats.byQuestion[r.questionNum] || {};
+    const qCanReveal = canRevealQuestion(r.isCorrect, statusInfo.revealAnswersPolicy, revealNow, isStaff);
     return {
       num: r.questionNum,
       questionNum: r.questionNum,
       student: r.student,
       firstStudent: firstMap[r.questionNum] !== undefined ? firstMap[r.questionNum] : r.student,
-      correct: revealNow ? r.correct : null,
+      canReveal: qCanReveal,
+      correct: qCanReveal ? r.correct : null,
       isCorrect: r.isCorrect,
+      numChoices: r.numChoices,
+      multiSelect: r.multiSelect,
       points: r.points,
       maxPoints: r.maxPoints,
-      explanation: revealNow ? r.explanation : null,
-      explanationPage: revealNow ? r.explanationPage : null,
-      explanationUrl: revealNow ? r.explanationUrl : null,
+      explanation: qCanReveal ? r.explanation : null,
+      explanationPage: qCanReveal ? r.explanationPage : null,
+      explanationUrl: qCanReveal ? r.explanationUrl : null,
       category: r.category || qStat.category || '',
       hasExplanation: Boolean(r.hasExplanation),
       correctRate: qStat.correctRate ?? null,
       difficultyTier: qStat.difficultyTier ?? null,
-      choiceRates: qStat.choiceRates ?? null,
-      topWrongChoice: qStat.topWrongChoice ?? null,
+      choiceRates: qCanReveal ? (qStat._choiceRatesIfRevealed ?? qStat.choiceRates ?? null) : null,
+      topWrongChoice: qCanReveal ? (qStat._topWrongIfRevealed ?? qStat.topWrongChoice ?? null) : null,
     };
   });
 
@@ -1950,7 +2162,7 @@ router.get('/exams/:examId/my-submission', authenticateToken, async (req, res) =
     firstSubmittedAt: submission.first_submitted_at ?? submission.submitted_at,
     submittedAt: submission.submitted_at,
     questionCount: latestGraded.totalQuestions,
-    choiceCount: Number(key.choice_count) || parsedKey.numChoices || 5,
+    choiceCount: clampChoiceCount(key.choice_count || parsedKey.numChoices || 5),
     ...statusInfo,
     canRevealAnswers: revealNow,
     explanationFile: revealNow ? explanationFile : null,
@@ -1987,7 +2199,7 @@ router.get('/exams/:examId/question-stats', authenticateToken, requireStaff, asy
 
   res.json({
     ...computed,
-    choiceCount: Number(key.choice_count) || parsedKey.numChoices || 5,
+    choiceCount: clampChoiceCount(key.choice_count || parsedKey.numChoices || 5),
     statsRevealPolicy: key.stats_reveal_policy || 'after_final',
     statsBasis: key.stats_basis || 'first',
     minStatsSample: key.min_stats_sample ?? 5,
@@ -2009,5 +2221,21 @@ router.get('/exams-with-keys', authenticateToken, async (req, res) => {
   );
   res.json(exams);
 });
+
+router._test = {
+  clampChoiceCount,
+  toChoiceArray,
+  normalizeAnswerValue,
+  areAnswersEqual,
+  parseAnswerKey,
+  normalizeAnswerMap,
+  serializeAnswersArray,
+  gradeAnswers,
+  computeOmrSessionStatus,
+  canRevealQuestion,
+  buildChoiceDistribution,
+  computeQuestionStatsFromRows,
+  buildStudentQuestionStats,
+};
 
 module.exports = router;

@@ -13,6 +13,7 @@ import StudentOmrGuideModal from '../../components/StudentOmrGuideModal';
 import StudentOmrSheet from '../../components/StudentOmrSheet';
 import StudentOmrResult from '../../components/StudentOmrResult';
 import { askConfirm } from '../../lib/feedback';
+import { toggleChoiceInAnswer, hasAnswerValue } from '../../lib/omrChoices';
 import {
   useMyScores,
   useStudentsList,
@@ -61,6 +62,14 @@ export default function ScoreView() {
   const [nowTick, setNowTick] = useState(() => Date.now());
   const autoSubmittedRef = useRef({});
   const handledDeepLinkRef = useRef(false);
+  const examCardRefs = useRef({});
+
+  const scrollToExamResult = (examId) => {
+    setTimeout(() => {
+      const el = examCardRefs.current[examId];
+      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 80);
+  };
 
   const user = getUser();
   const isStaff = ['admin', 'superadmin', 'assistant', 'teacher'].includes(user?.role) || ['조교', '선생님'].includes(user?.school);
@@ -96,6 +105,7 @@ export default function ScoreView() {
       handleOpenOmrMarking(targetExam);
     } else {
       setPreviewResultExamId(targetExam.examId);
+      scrollToExamResult(targetExam.examId);
     }
     setSearchParams({}, { replace: true });
   }, [searchParams, omrExams]);
@@ -131,6 +141,7 @@ export default function ScoreView() {
   const handleOpenOmrMarking = async (examItem) => {
     setOmrErrorMsg('');
     setOmrBannerMsg('');
+    setLastSubmitResult(null);
     try {
       const session = await startOmrMutation.mutateAsync(examItem.examId);
       const locked = session.lockedQuestions || examItem.lockedQuestions || {};
@@ -167,14 +178,17 @@ export default function ScoreView() {
     }
   };
 
-  const handleSelectBubble = (qNum, choiceNum) => {
+  const handleSelectBubble = (qNum, choiceNum, isMulti = false) => {
     if (!activeOmrExam) return;
     // wrong_only 재제출 시 이미 맞힌 문항은 잠금
     if (activeOmrExam.resubmitMode === 'wrong_only' && activeOmrExam.lockedQuestions?.[qNum] !== undefined) {
       return;
     }
     setMarkingAnswers(prev => {
-      const next = { ...prev, [qNum]: choiceNum };
+      const updatedVal = toggleChoiceInAnswer(prev[qNum], choiceNum, isMulti, false);
+      const next = { ...prev };
+      if (updatedVal === null) delete next[qNum];
+      else next[qNum] = updatedVal;
       const localKey = `omr_draft_${activeOmrExam.examId}_${activeOmrExam.attemptNum || 1}`;
       try { localStorage.setItem(localKey, JSON.stringify(next)); } catch {}
       saveDraftMutation.mutate({ examId: activeOmrExam.examId, answers: next });
@@ -184,18 +198,20 @@ export default function ScoreView() {
 
   const handleAutoSubmitByTimer = async () => {
     if (!activeOmrExam) return;
+    const submittedExamId = activeOmrExam.examId;
     try {
       const res = await submitOmrMutation.mutateAsync({
-        examId: activeOmrExam.examId,
+        examId: submittedExamId,
         answers: markingAnswers,
         autoSubmittedByTimer: true,
       });
-      const localKey = `omr_draft_${activeOmrExam.examId}_${activeOmrExam.attemptNum || 1}`;
+      const localKey = `omr_draft_${submittedExamId}_${activeOmrExam.attemptNum || 1}`;
       try { localStorage.removeItem(localKey); } catch {}
-      setLastSubmitResult({ examId: activeOmrExam.examId, examName: activeOmrExam.name, maxScore: activeOmrExam.maxScore, ...res });
-      setPreviewResultExamId(activeOmrExam.examId);
+      setLastSubmitResult({ examId: submittedExamId, examName: activeOmrExam.name, maxScore: activeOmrExam.maxScore, ...res });
+      setPreviewResultExamId(submittedExamId);
       setActiveOmrExam(null);
       setOmrBannerMsg(`⏱ 제한 시간이 종료되어 현재까지 마킹한 답안으로 자동 제출되었습니다. (${res.score}점)`);
+      scrollToExamResult(submittedExamId);
     } catch (err) {
       setOmrErrorMsg(err.message || '자동 제출 중 오류가 발생했습니다.');
     }
@@ -204,11 +220,12 @@ export default function ScoreView() {
   const handleSubmitOmr = async () => {
     if (!activeOmrExam) return;
     setOmrErrorMsg('');
+    const submittedExamId = activeOmrExam.examId;
     const numQ = activeOmrExam.questionCount || 20;
     const locked = activeOmrExam.lockedQuestions || {};
     const unmarked = [];
     for (let i = 1; i <= numQ; i++) {
-      if (locked[i] === undefined && !markingAnswers[i]) {
+      if (locked[i] === undefined && !hasAnswerValue(markingAnswers[i])) {
         unmarked.push(i);
       }
     }
@@ -224,16 +241,17 @@ export default function ScoreView() {
 
     try {
       const res = await submitOmrMutation.mutateAsync({
-        examId: activeOmrExam.examId,
+        examId: submittedExamId,
         answers: markingAnswers,
         autoSubmittedByTimer: false,
       });
-      const localKey = `omr_draft_${activeOmrExam.examId}_${activeOmrExam.attemptNum || 1}`;
+      const localKey = `omr_draft_${submittedExamId}_${activeOmrExam.attemptNum || 1}`;
       try { localStorage.removeItem(localKey); } catch {}
-      setLastSubmitResult({ examId: activeOmrExam.examId, examName: activeOmrExam.name, maxScore: activeOmrExam.maxScore, ...res });
-      setPreviewResultExamId(activeOmrExam.examId);
+      setLastSubmitResult({ examId: submittedExamId, examName: activeOmrExam.name, maxScore: activeOmrExam.maxScore, ...res });
+      setPreviewResultExamId(submittedExamId);
       setActiveOmrExam(null);
       setOmrBannerMsg(`${res.message} — ${res.score}점 (${res.correctCount}/${res.totalQuestions}문항 정답)`);
+      scrollToExamResult(submittedExamId);
     } catch (err) {
       setOmrErrorMsg(err.message || '답안 제출에 실패했습니다.');
     }
@@ -266,8 +284,10 @@ export default function ScoreView() {
     if (!ok) return;
     try {
       await finalizeOmrMutation.mutateAsync(examItem.examId);
+      setLastSubmitResult(null);
       setOmrBannerMsg('최종 제출로 확정되어 전체 정답 번호가 공개되었습니다.');
       setPreviewResultExamId(examItem.examId);
+      scrollToExamResult(examItem.examId);
     } catch (err) {
       setOmrErrorMsg(err.message);
     }
@@ -532,8 +552,10 @@ export default function ScoreView() {
 
               const wrongCount = exam.questionCount - (exam.latestCorrectCount || 0);
               const isShowingResult = previewResultExamId === exam.examId;
+              const isCorrectOnlyPolicy = exam.revealAnswersPolicy === 'correct_only';
+              const hasExtendedOrMulti = (exam.choiceCount || 5) > 5 || (exam.questionMeta || []).some(q => q.multiSelect || (q.numChoices && q.numChoices > 5));
               const resultPayload = lastSubmitResult?.examId === exam.examId
-                ? { choiceCount: exam.choiceCount, ...lastSubmitResult }
+                ? { choiceCount: exam.choiceCount, revealAnswersPolicy: exam.revealAnswersPolicy, ...lastSubmitResult }
                 : exam.lastGradedResults
                   ? {
                       score: exam.latestScore,
@@ -542,6 +564,7 @@ export default function ScoreView() {
                       questionCount: exam.questionCount,
                       choiceCount: exam.choiceCount,
                       attemptCount: exam.attemptCount,
+                      revealAnswersPolicy: exam.revealAnswersPolicy,
                       canRevealAnswers: exam.canRevealAnswers,
                       explanationFile: exam.explanationFile || null,
                       hasExplanationFile: Boolean(exam.hasExplanationFile),
@@ -551,10 +574,15 @@ export default function ScoreView() {
                   : null;
 
               return (
-                <div key={exam.examId} style={{
-                  padding: '13px 15px', borderRadius: 10,
-                  background: '#FFFFFF', border: '1px solid #DCE2EC'
-                }}>
+                <div
+                  key={exam.examId}
+                  ref={el => { examCardRefs.current[exam.examId] = el; }}
+                  style={{
+                    padding: '13px 15px', borderRadius: 10,
+                    background: '#FFFFFF', border: '1px solid #DCE2EC',
+                    scrollMarginTop: 14,
+                  }}
+                >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 10 }}>
                     <div style={{ flex: 1, minWidth: 200 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 5 }}>
@@ -592,13 +620,16 @@ export default function ScoreView() {
                       </div>
 
                       <div style={{ fontSize: 12, color: '#64748B', display: 'flex', flexWrap: 'wrap', gap: 10 }}>
-                        <span>{exam.questionCount}문항 ({exam.choiceCount}지선다)</span>
+                        <span>{exam.questionCount}문항 ({exam.choiceCount}지선다{hasExtendedOrMulti ? ' · 복수/확장 포함' : ''})</span>
                         <span>· 제한시간 {exam.timeLimitMinutes ? `${exam.timeLimitMinutes}분` : '없음'}</span>
                         <span>
                           · 재제출 {exam.allowResubmit
                             ? `${exam.cooldownMinutes}분 대기 후 가능 (최대 ${exam.maxAttempts === 0 ? '무제한' : `${exam.maxAttempts}회`})`
                             : '1회만 제출'}
                         </span>
+                        {isCorrectOnlyPolicy && (
+                          <span style={{ color: '#7F5C24', fontWeight: 600 }}>· 맞힌 문항만 정답·해설 공개</span>
+                        )}
                       </div>
 
                       {/* 1차 점수 / 재제출 점수 표시 */}
@@ -656,7 +687,7 @@ export default function ScoreView() {
                           }}>
                             {formatDurationMMSS(liveCooldownSec)} 후 재제출 가능
                           </div>
-                          {!selectedStudent && !exam.canRevealAnswers && (
+                          {!selectedStudent && !exam.canRevealAnswers && !isCorrectOnlyPolicy && (
                             <button type="button"
                               onClick={() => handleFinalizeEarly(exam)}
                               style={{
@@ -680,7 +711,7 @@ export default function ScoreView() {
                             }}>
                             틀린 {wrongCount}문항 재도전
                           </button>
-                          {!exam.canRevealAnswers && (
+                          {!exam.canRevealAnswers && !isCorrectOnlyPolicy && (
                             <button type="button"
                               onClick={() => handleFinalizeEarly(exam)}
                               style={{
@@ -703,7 +734,11 @@ export default function ScoreView() {
                             color: isShowingResult ? '#FFFFFF' : '#1E293B',
                             fontSize: 12, fontWeight: 600, cursor: 'pointer'
                           }}>
-                          {exam.canRevealAnswers ? '빠른 정답 · 해설 보기' : '1차 정오표(O/X) 보기'}
+                          {exam.canRevealAnswers
+                            ? '빠른 정답 · 해설 보기'
+                            : isCorrectOnlyPolicy
+                              ? '정오표(O/X) · 맞힌 문항 해설'
+                              : '1차 정오표(O/X) 보기'}
                         </button>
                       )}
                     </div>
@@ -711,7 +746,12 @@ export default function ScoreView() {
 
                   {/* 인라인 빠른 정답 & 정답과 해설 표시 */}
                   {isShowingResult && resultPayload && (
-                    <StudentOmrResult data={resultPayload} maxScore={exam.maxScore} />
+                    <StudentOmrResult
+                      data={resultPayload}
+                      maxScore={exam.maxScore}
+                      canRetryNow={effectiveStatus === 'retry_available' && !selectedStudent}
+                      onStartRetry={() => handleOpenOmrMarking(exam)}
+                    />
                   )}
                 </div>
               );
@@ -971,9 +1011,18 @@ export default function ScoreView() {
                   )}
 
                   {/* OMR 답안 확인 (빠른 정답 + 정답과 해설 렌더링) */}
-                  {selectedOmrExamId === s.exam_id && !omrLoading && omrData && Array.isArray(omrData.results) && (
-                    <StudentOmrResult data={omrData} maxScore={s.max_score || 100} />
-                  )}
+                  {selectedOmrExamId === s.exam_id && !omrLoading && omrData && Array.isArray(omrData.results) && (() => {
+                    const matchedOmrExam = omrExams.find(e => e.examId === s.exam_id);
+                    const canRetryFromHistory = Boolean(matchedOmrExam && matchedOmrExam.myStatus === 'retry_available' && !selectedStudent);
+                    return (
+                      <StudentOmrResult
+                        data={omrData}
+                        maxScore={s.max_score || 100}
+                        canRetryNow={canRetryFromHistory}
+                        onStartRetry={canRetryFromHistory ? () => handleOpenOmrMarking(matchedOmrExam) : null}
+                      />
+                    );
+                  })()}
 
                   {/* OMR 데이터 없음 */}
                   {selectedOmrExamId === s.exam_id && !omrLoading && (!omrData || !Array.isArray(omrData.results)) && (

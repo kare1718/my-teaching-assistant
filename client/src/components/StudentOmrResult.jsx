@@ -1,7 +1,14 @@
 import { useState, useRef, useEffect } from 'react';
 import { parseExplanationFileUrl } from '../lib/explanationFile';
+import {
+  CHOICE_SYMBOLS,
+  clampChoiceCount,
+  toChoiceArray,
+  hasAnswerValue,
+  areChoicesEqual,
+  formatChoiceLabel,
+} from '../lib/omrChoices';
 
-const CHOICE_SYMBOLS = ['', '①', '②', '③', '④', '⑤'];
 const FONT_D = "var(--font-display, 'Paperlogy', 'KoPub Dotum', sans-serif)";
 const FONT_B = "var(--font-body, 'KoPub Dotum', 'Paperlogy', sans-serif)";
 
@@ -29,10 +36,8 @@ const PALETTE = {
   sandBorder: '#E3D5BA',
 };
 
-function formatChoice(val) {
-  if (val === undefined || val === null || val === '') return '-';
-  const num = Number(val);
-  return CHOICE_SYMBOLS[num] || String(val);
+function formatChoice(val, compact = false) {
+  return formatChoiceLabel(val, compact);
 }
 
 function getRateColor(rate) {
@@ -49,13 +54,14 @@ function getRateBarColor(rate) {
   return PALETTE.brickText;
 }
 
-// 컴팩트 선지별 선택 비율 바 (①~⑤ 가로 비율 막대, 왼쪽 선 없는 균일 1px 테두리)
+// 컴팩트 선지별 선택 비율 바 (①~⑩ 가로 비율 막대, 6지 이상은 5열 2줄 배치, 왼쪽 선 없는 균일 1px 테두리)
 function ChoiceDistributionBar({ result, choiceCount = 5 }) {
   if (!result?.choiceRates) return null;
-  const numC = Math.max(3, Math.min(5, Number(choiceCount) || 5));
-  const correctNum = Number(result.correct);
-  const studentNum = Number(result.student);
+  const numC = clampChoiceCount(result.numChoices || choiceCount || 5);
+  const correctSet = new Set(toChoiceArray(result.correct, numC));
+  const studentSet = new Set(toChoiceArray(result.student, numC));
   const topWrongNum = result.topWrongChoice?.choice ? Number(result.topWrongChoice.choice) : null;
+  const gridCols = numC > 5 ? 5 : numC;
 
   return (
     <div style={{
@@ -70,21 +76,21 @@ function ChoiceDistributionBar({ result, choiceCount = 5 }) {
         marginBottom: 7,
       }}>
         <span style={{ fontFamily: FONT_D, fontSize: 11.5, fontWeight: 700, color: PALETTE.navySub }}>
-          선지별 선택 비율
+          선지별 선택 비율{result.multiSelect ? ' (복수 선택)' : ''}
         </span>
         {result.topWrongChoice && (
           <span style={{ fontFamily: FONT_D, fontSize: 11, color: PALETTE.brickText, fontWeight: 600 }}>
             최다 오답 {formatChoice(result.topWrongChoice.choice)} ({result.topWrongChoice.rate}%)
-            {studentNum === topWrongNum && !result.isCorrect ? ' · 내 선택' : ''}
+            {topWrongNum && studentSet.has(topWrongNum) && !result.isCorrect ? ' · 내 선택' : ''}
           </span>
         )}
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: `repeat(${numC}, minmax(0, 1fr))`, gap: 6 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: `repeat(${gridCols}, minmax(0, 1fr))`, gap: 6 }}>
         {Array.from({ length: numC }, (_, idx) => idx + 1).map(c => {
           const pct = Number(result.choiceRates[String(c)] ?? 0);
-          const isCorrectChoice = c === correctNum;
-          const isMyChoice = c === studentNum;
+          const isCorrectChoice = correctSet.has(c);
+          const isMyChoice = studentSet.has(c);
           const isTopWrong = c === topWrongNum && !isCorrectChoice;
 
           let barColor = '#CBD5E1';
@@ -159,7 +165,7 @@ function ChoiceDistributionBar({ result, choiceCount = 5 }) {
  * - 하단: 정답과 해설 (선택 문항 포커스 바 + 선지별 선택 비율 + Google Drive / 네이버 MYBOX 연동 뷰어 + 문항별 상세)
  * - 재제출 대기 중(canRevealAnswers=false)에는 정답·해설 링크·선지 분포를 서버·UI 모두 비공개 유지
  */
-export default function StudentOmrResult({ data, maxScore = 100 }) {
+export default function StudentOmrResult({ data, maxScore = 100, onStartRetry = null, canRetryNow = false }) {
   const [filterMode, setFilterMode] = useState('all'); // 'all' | 'wrong'
   const [insightFilter, setInsightFilter] = useState('all'); // 'all' | 'basic_miss' | 'hard_hit'
   const [selectedQ, setSelectedQ] = useState(null);
@@ -188,6 +194,11 @@ export default function StudentOmrResult({ data, maxScore = 100 }) {
   const wrongCount = Math.max(0, results.length - correctCount);
   const percentage = questionCount > 0 ? Math.round((correctCount / questionCount) * 100) : 0;
   const canReveal = Boolean(data.canRevealAnswers);
+  const isCorrectOnlyMode = data.revealAnswersPolicy === 'correct_only';
+  const isItemRevealed = (r) => (r && typeof r.canReveal === 'boolean' ? r.canReveal : canReveal);
+  const revealedCount = results.filter(isItemRevealed).length;
+  const lockedCount = Math.max(0, results.length - revealedCount);
+  const hasAnyRevealed = revealedCount > 0;
   const hasRetest = (data.attemptCount || 1) >= 2 && data.firstScore !== null && data.firstScore !== undefined;
   const statsSummary = data.statsSummary || null;
   const showRates = Boolean(statsSummary?.canShowRate) || results.some(r => r.correctRate !== null && r.correctRate !== undefined);
@@ -204,8 +215,9 @@ export default function StudentOmrResult({ data, maxScore = 100 }) {
   const activeResult = selectedQ !== null
     ? results.find(r => (r.num || r.questionNum) === selectedQ) || null
     : null;
-  const activePage = activeResult?.explanationPage || null;
-  const activeQuestionFile = canReveal && activeResult?.explanationUrl
+  const activeRevealed = activeResult ? isItemRevealed(activeResult) : false;
+  const activePage = activeRevealed ? (activeResult?.explanationPage || null) : null;
+  const activeQuestionFile = activeRevealed && activeResult?.explanationUrl
     ? parseExplanationFileUrl(activeResult.explanationUrl, activePage)
     : null;
   const parsedExamFile = rawExamFile?.url
@@ -213,13 +225,16 @@ export default function StudentOmrResult({ data, maxScore = 100 }) {
     : null;
 
   const perQuestionDetailCount = results.filter(r => (
-    (typeof r.explanation === 'string' && r.explanation.trim().length > 0) ||
-    Boolean(r.explanationUrl)
+    isItemRevealed(r) && (
+      (typeof r.explanation === 'string' && r.explanation.trim().length > 0) ||
+      Boolean(r.explanationUrl)
+    )
   )).length;
   const hasAnyFile = Boolean(parsedExamFile) || Boolean(data.hasExplanationFile);
 
   const visibleExplanations = results.filter(r => {
     if (filterMode === 'wrong') return !r.isCorrect;
+    if (filterMode === 'revealed') return isItemRevealed(r);
     return true;
   });
 
@@ -232,7 +247,7 @@ export default function StudentOmrResult({ data, maxScore = 100 }) {
   const scrollToExplanation = (qNum) => {
     setSelectedQ(qNum);
 
-    if (!canReveal) {
+    if (!hasAnyRevealed) {
       if (lockedNoticeRef.current) {
         lockedNoticeRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
@@ -241,11 +256,11 @@ export default function StudentOmrResult({ data, maxScore = 100 }) {
     }
 
     const targetItem = results.find(r => (r.num || r.questionNum) === qNum);
-    const hasCardForTarget = perQuestionDetailCount > 0 && (
+    const targetRevealed = isItemRevealed(targetItem);
+    const hasCardForTarget = (!parsedExamFile) || (perQuestionDetailCount > 0 && targetRevealed && (
       (typeof targetItem?.explanation === 'string' && targetItem.explanation.trim().length > 0) ||
-      Boolean(targetItem?.explanationUrl) ||
-      !parsedExamFile
-    );
+      Boolean(targetItem?.explanationUrl)
+    ));
 
     if (parsedExamFile && !hasCardForTarget) {
       if (explanationSectionRef.current) {
@@ -342,15 +357,32 @@ export default function StudentOmrResult({ data, maxScore = 100 }) {
                   · 오답 <strong style={{ fontFamily: FONT_D }}>{wrongCount}문항</strong>
                 </span>
               )}
-              {!canReveal && (
+              {isCorrectOnlyMode && lockedCount > 0 ? (
+                <span style={{ marginLeft: 8, color: PALETTE.sandText, fontWeight: 600 }}>
+                  · 맞힌 {revealedCount}문항 정답·해설 공개 (틀린 {lockedCount}문항은 맞힐 때까지 비공개)
+                </span>
+              ) : !canReveal ? (
                 <span style={{ marginLeft: 8, color: PALETTE.sandText, fontWeight: 600 }}>
                   · 정답과 해설은 재제출 완료 후 공개됩니다
                 </span>
-              )}
+              ) : null}
             </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            {canRetryNow && onStartRetry && wrongCount > 0 && (
+              <button
+                type="button"
+                onClick={onStartRetry}
+                style={{
+                  fontFamily: FONT_D, fontSize: 12, fontWeight: 700,
+                  padding: '6px 12px', borderRadius: 7, border: 'none',
+                  background: PALETTE.navy, color: PALETTE.white, cursor: 'pointer',
+                }}
+              >
+                틀린 {wrongCount}문항 재도전 &rarr;
+              </button>
+            )}
             <div style={{ width: 92, height: 6, background: PALETTE.borderSoft, borderRadius: 999, overflow: 'hidden' }}>
               <div style={{
                 width: `${percentage}%`, height: '100%', borderRadius: 999,
@@ -464,9 +496,11 @@ export default function StudentOmrResult({ data, maxScore = 100 }) {
               빠른 정답
             </span>
             <span style={{ fontSize: 11.5, color: PALETTE.muted }}>
-              {canReveal
-                ? '문항을 클릭하면 아래 선지 분포와 해설로 이동합니다'
-                : '재제출 전에는 내 답과 O/X만 표시됩니다'}
+              {isCorrectOnlyMode && lockedCount > 0
+                ? '맞힌 문항을 클릭하면 정답·해설이 열리며, 틀린 문항은 맞힐 때까지 비공개입니다'
+                : hasAnyRevealed
+                  ? '문항을 클릭하면 아래 선지 분포와 해설로 이동합니다'
+                  : '재제출 전에는 내 답과 O/X만 표시됩니다'}
             </span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontFamily: FONT_D, fontSize: 11, color: PALETTE.muted }}>
@@ -490,7 +524,8 @@ export default function StudentOmrResult({ data, maxScore = 100 }) {
         }}>
           {results.map(r => {
             const qNum = r.num || r.questionNum;
-            const changedOnRetry = r.firstStudent !== undefined && r.firstStudent !== '' && String(r.firstStudent) !== String(r.student);
+            const qRevealed = isItemRevealed(r);
+            const changedOnRetry = hasAnswerValue(r.firstStudent) && !areChoicesEqual(r.firstStudent, r.student);
             const isHovered = hoveredQ === qNum;
             const isSelected = selectedQ === qNum;
             const hasRate = r.correctRate !== null && r.correctRate !== undefined;
@@ -508,7 +543,7 @@ export default function StudentOmrResult({ data, maxScore = 100 }) {
                 onClick={() => scrollToExplanation(qNum)}
                 onMouseEnter={() => setHoveredQ(qNum)}
                 onMouseLeave={() => setHoveredQ(null)}
-                title={canReveal ? `${qNum}번 정답률·선지 분포 및 해설 보기` : `${qNum}번 결과`}
+                title={qRevealed ? `${qNum}번 정답률·선지 분포 및 해설 보기` : `${qNum}번 결과 (정답·해설 비공개)`}
                 style={{
                   textAlign: 'left',
                   padding: '7px 8px',
@@ -542,20 +577,22 @@ export default function StudentOmrResult({ data, maxScore = 100 }) {
                   </span>
                 </div>
 
-                {canReveal ? (
-                  <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 4 }}>
+                {qRevealed ? (
+                  <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 4, flexWrap: 'wrap' }}>
                     <span style={{
-                      fontFamily: FONT_D, fontSize: 16, fontWeight: 700, lineHeight: 1.2,
+                      fontFamily: FONT_D,
+                      fontSize: Array.isArray(r.correct) && r.correct.length > 1 ? 12.5 : 16,
+                      fontWeight: 700, lineHeight: 1.2,
                       color: r.isCorrect ? PALETTE.sageText : PALETTE.navy,
                     }}>
-                      {formatChoice(r.correct)}
+                      {formatChoice(r.correct, true)}
                     </span>
                     {!r.isCorrect && (
                       <span style={{
                         fontFamily: FONT_D, fontSize: 10.5, fontWeight: 600,
                         color: PALETTE.brickText, textDecoration: 'line-through',
                       }}>
-                        {formatChoice(r.student)}
+                        {formatChoice(r.student, true)}
                       </span>
                     )}
                     {r.isCorrect && changedOnRetry && (
@@ -565,16 +602,18 @@ export default function StudentOmrResult({ data, maxScore = 100 }) {
                     )}
                   </div>
                 ) : (
-                  <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 4 }}>
+                  <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 4, flexWrap: 'wrap' }}>
                     <span style={{
-                      fontFamily: FONT_D, fontSize: 15, fontWeight: 700, lineHeight: 1.2,
+                      fontFamily: FONT_D,
+                      fontSize: Array.isArray(r.student) && r.student.length > 1 ? 12.5 : 15,
+                      fontWeight: 700, lineHeight: 1.2,
                       color: r.isCorrect ? PALETTE.sageText : PALETTE.brickText,
                     }}>
-                      {formatChoice(r.student)}
+                      {formatChoice(r.student, true)}
                     </span>
                     {!r.isCorrect && (
                       <span style={{ fontFamily: FONT_D, fontSize: 9.5, fontWeight: 600, color: PALETTE.sandText }}>
-                        비공개
+                        {isCorrectOnlyMode ? '재도전 잠금' : '비공개'}
                       </span>
                     )}
                   </div>
@@ -603,7 +642,7 @@ export default function StudentOmrResult({ data, maxScore = 100 }) {
                   </div>
                 )}
 
-                {canReveal && (
+                {qRevealed ? (
                   <div style={{
                     fontFamily: FONT_D, fontSize: 9.5,
                     color: isSelected || isHovered ? PALETTE.navy : PALETTE.muted,
@@ -613,7 +652,15 @@ export default function StudentOmrResult({ data, maxScore = 100 }) {
                     <span>{r.explanationPage ? `${r.explanationPage}쪽` : (r.category || '해설 보기')}</span>
                     <span>&darr;</span>
                   </div>
-                )}
+                ) : isCorrectOnlyMode ? (
+                  <div style={{
+                    fontFamily: FONT_D, fontSize: 9,
+                    color: PALETTE.sandText,
+                    marginTop: 'auto',
+                  }}>
+                    맞히면 해설 공개
+                  </div>
+                ) : null}
               </button>
             );
           })}
@@ -641,7 +688,7 @@ export default function StudentOmrResult({ data, maxScore = 100 }) {
             <span style={{ fontFamily: FONT_D, fontSize: 13.5, fontWeight: 700, color: PALETTE.navy }}>
               정답과 해설
             </span>
-            {canReveal && displayFile && (
+            {hasAnyRevealed && displayFile && (
               <span style={{
                 fontFamily: FONT_D, fontSize: 11, fontWeight: 600,
                 padding: '2px 8px', borderRadius: 4,
@@ -653,7 +700,7 @@ export default function StudentOmrResult({ data, maxScore = 100 }) {
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            {canReveal && displayFile && (
+            {hasAnyRevealed && displayFile && (
               <a
                 href={displayFile.openUrl}
                 target="_blank"
@@ -669,10 +716,13 @@ export default function StudentOmrResult({ data, maxScore = 100 }) {
                 새 창에서 열기 &#8599;
               </a>
             )}
-            {canReveal && (!parsedExamFile || perQuestionDetailCount > 0) && (
+            {hasAnyRevealed && (!parsedExamFile || perQuestionDetailCount > 0) && (
               <>
                 {[
                   { key: 'all', label: `전체 ${results.length}` },
+                  ...(isCorrectOnlyMode && lockedCount > 0
+                    ? [{ key: 'revealed', label: `공개됨 ${revealedCount}` }]
+                    : []),
                   { key: 'wrong', label: `틀린 문항 ${wrongCount}` },
                 ].map(tab => {
                   const active = filterMode === tab.key;
@@ -698,7 +748,7 @@ export default function StudentOmrResult({ data, maxScore = 100 }) {
           </div>
         </div>
 
-        {!canReveal ? (
+        {!hasAnyRevealed ? (
           <div
             ref={lockedNoticeRef}
             style={{
@@ -711,11 +761,14 @@ export default function StudentOmrResult({ data, maxScore = 100 }) {
             }}
           >
             <div style={{ fontFamily: FONT_D, fontSize: 13.5, fontWeight: 700, color: PALETTE.sandText, marginBottom: 4 }}>
-              정답과 해설 비공개 (재제출 대기 중)
+              {isCorrectOnlyMode
+                ? '정답과 해설 비공개 (맞힌 문항부터 즉시 공개)'
+                : '정답과 해설 비공개 (재제출 대기 중)'}
             </div>
             <div style={{ fontSize: 12.5, color: PALETTE.text, lineHeight: 1.65 }}>
-              재제출 기회가 남아 있어 베끼기 방지를 위해 실제 정답 번호, 선지별 선택 비율, 연동된 해설 파일을 숨겨 두었습니다.
-              오답 재도전을 마치거나 최종 확정하면 이 영역에 모두 열립니다.
+              {isCorrectOnlyMode
+                ? '아직 맞힌 문항이 없어 정답과 해설이 잠겨 있습니다. 오답 재도전으로 문항을 맞힐 때마다 해당 문항의 정답, 해설, 선지 분포가 즉시 열립니다.'
+                : '재제출 기회가 남아 있어 베끼기 방지를 위해 실제 정답 번호, 선지별 선택 비율, 연동된 해설 파일을 숨겨 두었습니다. 오답 재도전을 마치거나 최종 확정하면 이 영역에 모두 열립니다.'}
             </div>
             {hasAnyFile && (
               <div style={{ fontFamily: FONT_D, fontSize: 11.5, fontWeight: 600, color: PALETTE.sandText, marginTop: 6 }}>
@@ -725,8 +778,39 @@ export default function StudentOmrResult({ data, maxScore = 100 }) {
           </div>
         ) : (
           <div style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 12 }}>
+            {isCorrectOnlyMode && lockedCount > 0 && (
+              <div style={{
+                padding: '10px 12px',
+                borderRadius: 8,
+                background: PALETTE.sandBg,
+                border: `1px solid ${PALETTE.sandBorder}`,
+                display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8,
+              }}>
+                <div style={{ fontSize: 12, color: PALETTE.text, lineHeight: 1.55 }}>
+                  <strong style={{ fontFamily: FONT_D, color: PALETTE.sandText }}>
+                    맞힌 {revealedCount}문항의 정답과 해설만 공개되었습니다.
+                  </strong>{' '}
+                  틀린 {lockedCount}문항은 오답 재도전으로 맞힐 때까지 비공개로 유지됩니다.
+                  {hasAnyFile && !canReveal && ' (전체 해설지 파일은 모든 문항 정답 시 열립니다.)'}
+                </div>
+                {canRetryNow && onStartRetry && (
+                  <button
+                    type="button"
+                    onClick={onStartRetry}
+                    style={{
+                      fontFamily: FONT_D, fontSize: 11.5, fontWeight: 700,
+                      padding: '5px 11px', borderRadius: 6, border: 'none',
+                      background: PALETTE.navy, color: PALETTE.white, cursor: 'pointer', whiteSpace: 'nowrap',
+                    }}
+                  >
+                    틀린 {lockedCount}문항 재도전 &rarr;
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* A. 선택한 문항 포커스 바 + 선지별 선택 비율 */}
-            {displayFile && activeResult && (
+            {displayFile && activeResult && activeRevealed && (
               <div style={{
                 padding: '10px 12px',
                 borderRadius: 8,
@@ -969,13 +1053,14 @@ export default function StudentOmrResult({ data, maxScore = 100 }) {
                   </div>
                 ) : (
                   visibleExplanations
-                    .filter(r => !parsedExamFile || (typeof r.explanation === 'string' && r.explanation.trim()) || Boolean(r.explanationUrl))
+                    .filter(r => !parsedExamFile || !isItemRevealed(r) || (typeof r.explanation === 'string' && r.explanation.trim()) || Boolean(r.explanationUrl))
                     .map(r => {
                       const qNum = r.num || r.questionNum;
+                      const qRevealed = isItemRevealed(r);
                       const isHighlighted = highlightedQ === qNum;
-                      const changedOnRetry = r.firstStudent !== undefined && r.firstStudent !== '' && String(r.firstStudent) !== String(r.student);
-                      const expText = typeof r.explanation === 'string' ? r.explanation.trim() : '';
-                      const qFile = r.explanationUrl ? parseExplanationFileUrl(r.explanationUrl, r.explanationPage) : null;
+                      const changedOnRetry = hasAnswerValue(r.firstStudent) && !areChoicesEqual(r.firstStudent, r.student);
+                      const expText = qRevealed && typeof r.explanation === 'string' ? r.explanation.trim() : '';
+                      const qFile = qRevealed && r.explanationUrl ? parseExplanationFileUrl(r.explanationUrl, r.explanationPage) : null;
 
                       return (
                         <div
@@ -1028,9 +1113,15 @@ export default function StudentOmrResult({ data, maxScore = 100 }) {
                                 </span>
                               )}
                               <span style={{ color: PALETTE.border }}>|</span>
-                              <span style={{ fontFamily: FONT_D, fontSize: 12.5, fontWeight: 700, color: PALETTE.navy }}>
-                                정답 {formatChoice(r.correct)}
-                              </span>
+                              {qRevealed ? (
+                                <span style={{ fontFamily: FONT_D, fontSize: 12.5, fontWeight: 700, color: PALETTE.navy }}>
+                                  정답 {formatChoice(r.correct)}
+                                </span>
+                              ) : (
+                                <span style={{ fontFamily: FONT_D, fontSize: 11.5, fontWeight: 700, color: PALETTE.sandText }}>
+                                  정답 비공개
+                                </span>
+                              )}
                               <span style={{ fontFamily: FONT_D, fontSize: 12, color: r.isCorrect ? PALETTE.sageText : PALETTE.brickText }}>
                                 {changedOnRetry
                                   ? `1차 ${formatChoice(r.firstStudent)} → 재제출 ${formatChoice(r.student)}`
@@ -1045,7 +1136,7 @@ export default function StudentOmrResult({ data, maxScore = 100 }) {
                                   정답률 {r.correctRate}%
                                 </span>
                               )}
-                              {r.explanationPage && (
+                              {qRevealed && r.explanationPage && (
                                 <span style={{
                                   fontFamily: FONT_D, fontSize: 10.5, fontWeight: 600,
                                   padding: '1px 6px', borderRadius: 4,
@@ -1090,20 +1181,37 @@ export default function StudentOmrResult({ data, maxScore = 100 }) {
                           </div>
 
                           <div style={{ padding: '11px 13px' }}>
-                            {!displayFile && r.choiceRates && (
-                              <div style={{ marginBottom: expText ? 10 : 0 }}>
-                                <ChoiceDistributionBar result={r} choiceCount={choiceCount} />
+                            {!qRevealed ? (
+                              <div style={{
+                                padding: '9px 11px',
+                                borderRadius: 7,
+                                background: PALETTE.sandBg,
+                                border: `1px solid ${PALETTE.sandBorder}`,
+                                fontSize: 12.5,
+                                color: PALETTE.sandText,
+                                fontWeight: 600,
+                                lineHeight: 1.55,
+                              }}>
+                                틀린 문항은 맞힐 때까지 정답·해설·선지 분포가 공개되지 않습니다. 다시 풀어 맞히면 이 영역이 즉시 열립니다.
                               </div>
+                            ) : (
+                              <>
+                                {!displayFile && r.choiceRates && (
+                                  <div style={{ marginBottom: expText ? 10 : 0 }}>
+                                    <ChoiceDistributionBar result={r} choiceCount={choiceCount} />
+                                  </div>
+                                )}
+                                <div style={{
+                                  fontSize: 13.5,
+                                  lineHeight: 1.75,
+                                  color: expText ? PALETTE.text : PALETTE.mutedLight,
+                                  whiteSpace: 'pre-wrap',
+                                  wordBreak: 'keep-all',
+                                }}>
+                                  {expText || (qFile ? `${qFile.providerLabel}에 연동된 문항 해설 파일에서 확인하세요.` : '등록된 해설이 없습니다.')}
+                                </div>
+                              </>
                             )}
-                            <div style={{
-                              fontSize: 13.5,
-                              lineHeight: 1.75,
-                              color: expText ? PALETTE.text : PALETTE.mutedLight,
-                              whiteSpace: 'pre-wrap',
-                              wordBreak: 'keep-all',
-                            }}>
-                              {expText || (qFile ? `${qFile.providerLabel}에 연동된 문항 해설 파일에서 확인하세요.` : '등록된 해설이 없습니다.')}
-                            </div>
                           </div>
                         </div>
                       );

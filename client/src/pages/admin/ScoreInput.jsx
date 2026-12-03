@@ -1,11 +1,23 @@
 import { useState, useEffect, useRef } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { api, apiPost, apiPut, apiDelete, getUser } from '../../api';
+import { api, apiPost, apiPut, apiDelete, apiUpload, getUser } from '../../api';
 import { useTenantConfig, getAllGrades } from '../../contexts/TenantContext';
 import { BarChart, Bar, AreaChart, Area, ScatterChart, Scatter, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell, ReferenceLine, ZAxis } from 'recharts';
 import { askConfirm } from '../../lib/feedback';
 import { parseExplanationFileUrl } from '../../lib/explanationFile';
 import AdminOmrStatsPanel from '../../components/AdminOmrStatsPanel';
+import {
+  CHOICE_SYMBOLS,
+  clampChoiceCount,
+  toChoiceArray,
+  normalizeAnswerValue,
+  hasAnswerValue,
+  areChoicesEqual,
+  toggleChoiceInAnswer,
+  formatChoiceLabel,
+  parseQuickAnswersInput,
+  serializeQuickAnswersString,
+} from '../../lib/omrChoices';
 
 const FONT_D = "var(--font-display, 'Paperlogy', 'KoPub Dotum', sans-serif)";
 
@@ -312,6 +324,8 @@ export default function ScoreInput() {
   const [akExamId, setAkExamId] = useState('');
   const [akNumQuestions, setAkNumQuestions] = useState(20);
   const [akNumChoices, setAkNumChoices] = useState(5);
+  const [akQuestionChoices, setAkQuestionChoices] = useState({}); // { [qNum]: 3..10 } (문항별 선지 수 오버라이드)
+  const [akMultiSelect, setAkMultiSelect] = useState({}); // { [qNum]: true } ("모두 고르시오" 복수 정답)
   const [akScoringType, setAkScoringType] = useState('equal');
   const [akMaxScore, setAkMaxScore] = useState(100);
   const [akDefaultPoints, setAkDefaultPoints] = useState(5);
@@ -341,6 +355,11 @@ export default function ScoreInput() {
   const [akMinStatsSample, setAkMinStatsSample] = useState(5);
   const [akLoading, setAkLoading] = useState(false);
   const [akExistingKey, setAkExistingKey] = useState(false);
+  const [akPdfParsing, setAkPdfParsing] = useState(false);
+  const [akPdfResult, setAkPdfResult] = useState(null);
+  const [akPdfError, setAkPdfError] = useState('');
+  const [akPdfDragging, setAkPdfDragging] = useState(false);
+  const akPdfInputRef = useRef(null);
   const akExplanationRefs = useRef({});
 
   // === OMR state ===
@@ -365,8 +384,10 @@ export default function ScoreInput() {
       const data = await api(`/scores/exams/${examId}/answer-key`);
       if (data && data.answer_key) {
         const key = typeof data.answer_key === 'string' ? JSON.parse(data.answer_key) : data.answer_key;
-        setAkNumQuestions(data.question_count || key.numQuestions || 20);
-        setAkNumChoices(data.choice_count || key.numChoices || 5);
+        const numQ = data.question_count || key.numQuestions || 20;
+        const baseChoices = clampChoiceCount(data.choice_count || key.numChoices || 5);
+        setAkNumQuestions(numQ);
+        setAkNumChoices(baseChoices);
         setAkScoringType(key.scoringType || 'equal');
         setAkMaxScore(key.maxScore || 100);
         setAkDefaultPoints(key.defaultPoints || 5);
@@ -382,9 +403,13 @@ export default function ScoreInput() {
         setAkMinStatsSample(data.min_stats_sample !== undefined && data.min_stats_sample !== null ? Number(data.min_stats_sample) : (key.minStatsSample ?? 5));
         setAkExpFileUrl(key.explanationFile?.url || '');
         setAkExpFileTitle(key.explanationFile?.title || '');
-        const ans = {}, pts = {}, exps = {}, pages = {}, urls = {}, cats = {};
+        const ans = {}, pts = {}, exps = {}, pages = {}, urls = {}, cats = {}, qChoices = {}, multi = {};
         (key.questions || []).forEach(q => {
-          ans[q.num] = q.answer;
+          const effC = clampChoiceCount(q.numChoices || baseChoices);
+          const norm = normalizeAnswerValue(q.answer, effC);
+          ans[q.num] = norm !== null ? norm : q.answer;
+          if (q.numChoices && effC !== baseChoices) qChoices[q.num] = effC;
+          if (q.multiSelect || (Array.isArray(norm) && norm.length > 1)) multi[q.num] = true;
           if (q.points !== undefined) pts[q.num] = q.points;
           if (typeof q.explanation === 'string' && q.explanation.trim()) exps[q.num] = q.explanation;
           if (q.explanationPage) pages[q.num] = q.explanationPage;
@@ -392,13 +417,15 @@ export default function ScoreInput() {
           if (typeof q.category === 'string' && q.category.trim()) cats[q.num] = q.category.trim();
         });
         setAkAnswers(ans);
+        setAkQuestionChoices(qChoices);
+        setAkMultiSelect(multi);
         setAkPoints(pts);
         setAkExplanations(exps);
         setAkExpPages(pages);
         setAkExpUrls(urls);
         setAkCategories(cats);
         setAkShowExplanations(Object.keys(exps).length > 0 || Object.keys(pages).length > 0 || Object.keys(urls).length > 0 || Object.keys(cats).length > 0);
-        setAkQuickString((key.questions || []).map(q => q.answer).join(''));
+        setAkQuickString(serializeQuickAnswersString(ans, numQ, baseChoices, qChoices));
         setAkExistingKey(true);
       } else { resetAnswerKeyForm(); setAkExistingKey(false); }
     } catch (e) { resetAnswerKeyForm(); setAkExistingKey(false); }
@@ -406,17 +433,113 @@ export default function ScoreInput() {
   };
 
   const resetAnswerKeyForm = () => {
-    setAkAnswers({}); setAkPoints({}); setAkExplanations({});
+    setAkAnswers({}); setAkQuestionChoices({}); setAkMultiSelect({}); setAkPoints({}); setAkExplanations({});
     setAkExpFileUrl(''); setAkExpFileTitle(''); setAkExpPages({}); setAkExpUrls({}); setAkCategories({});
     setAkPageRangeStr(''); setAkCategoryRangeStr('');
     setAkShowExplanations(false); setAkShowBulkExplanation(false); setAkBulkExplanationText('');
     setAkQuickString('');
+    setAkPdfResult(null); setAkPdfError('');
     setAkNumQuestions(20); setAkNumChoices(5);
     setAkScoringType('equal'); setAkMaxScore(100); setAkDefaultPoints(5);
     setAkStudentOmrEnabled(false); setAkTimeLimitMinutes('');
     setAkAllowResubmit(true); setAkResubmitCooldownMinutes(30);
     setAkMaxAttempts(2); setAkResubmitMode('wrong_only'); setAkRevealAnswersPolicy('after_final');
     setAkStatsRevealPolicy('after_final'); setAkStatsBasis('first'); setAkMinStatsSample(5);
+  };
+
+  const applyParsedPdfAnswerKey = (parsed) => {
+    if (!parsed || !Array.isArray(parsed.questions) || parsed.questions.length === 0) return;
+    const nextNumQ = parsed.numQuestions || parsed.questions.length;
+    const nextNumC = clampChoiceCount(parsed.numChoices || 5);
+    const nextAns = {};
+    const nextQChoices = {};
+    const nextMulti = {};
+    const nextPts = {};
+    const nextPages = { ...akExpPages };
+    const nextCats = { ...akCategories };
+    const nextExps = { ...akExplanations };
+
+    parsed.questions.forEach(q => {
+      const effC = clampChoiceCount(q.numChoices || nextNumC);
+      const norm = normalizeAnswerValue(q.answer, effC);
+      nextAns[q.num] = norm !== null ? norm : q.answer;
+      if (q.numChoices && effC !== nextNumC) nextQChoices[q.num] = effC;
+      if (q.multiSelect || (Array.isArray(norm) && norm.length > 1)) nextMulti[q.num] = true;
+      if (q.points !== undefined && q.points !== null) nextPts[q.num] = q.points;
+      if (q.page) nextPages[q.num] = q.page;
+      if (q.category) nextCats[q.num] = q.category;
+      if (q.explanation) nextExps[q.num] = q.explanation;
+    });
+
+    setAkNumQuestions(nextNumQ);
+    setAkNumChoices(nextNumC);
+    setAkQuestionChoices(nextQChoices);
+    setAkMultiSelect(nextMulti);
+    if (parsed.maxScore) setAkMaxScore(parsed.maxScore);
+    setAkScoringType(parsed.scoringType === 'individual' ? 'individual' : 'equal');
+    if (parsed.scoringType === 'individual') {
+      const firstPt = parsed.questions.find(q => q.points !== undefined)?.points;
+      if (firstPt !== undefined) setAkDefaultPoints(firstPt);
+      setAkPoints(nextPts);
+    } else {
+      setAkPoints({});
+    }
+    setAkAnswers(nextAns);
+    setAkQuickString(serializeQuickAnswersString(nextAns, nextNumQ, nextNumC, nextQChoices));
+    setAkExpPages(nextPages);
+    setAkCategories(nextCats);
+    setAkExplanations(nextExps);
+    if (parsed.pagesDetectedCount > 0 || parsed.categoriesDetectedCount > 0) {
+      setAkShowExplanations(true);
+    }
+    setAkPdfResult(parsed);
+    setAkPdfError('');
+    setMsg(`PDF에서 ${parsed.recognizedCount}문항의 정답을 자동 인식했습니다. 확인 후 아래 저장 버튼을 눌러주세요.`);
+    setTimeout(() => setMsg(''), 4000);
+  };
+
+  const handleParseAnswerKeyPdfFile = async (file) => {
+    if (!file) return;
+    if (file.size > 15 * 1024 * 1024) {
+      setAkPdfError('파일 크기는 최대 15MB까지 업로드할 수 있습니다.');
+      return;
+    }
+    setAkPdfParsing(true);
+    setAkPdfError('');
+    setAkPdfResult(null);
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+      if (akNumChoices) formData.append('expectedNumChoices', String(akNumChoices));
+      const data = await apiUpload('/scores/answer-key/parse-pdf', formData);
+      applyParsedPdfAnswerKey(data);
+    } catch (err) {
+      setAkPdfError(err.message || 'PDF 정답표 자동 인식에 실패했습니다.');
+    } finally {
+      setAkPdfParsing(false);
+      if (akPdfInputRef.current) akPdfInputRef.current.value = '';
+    }
+  };
+
+  const handleParseAnswerKeyFromDrive = async () => {
+    if (!akExpFileUrl.trim()) {
+      setAkPdfError('먼저 아래 해설 파일 공유 링크 칸에 Google Drive 링크를 입력해 주세요.');
+      return;
+    }
+    setAkPdfParsing(true);
+    setAkPdfError('');
+    setAkPdfResult(null);
+    try {
+      const data = await apiPost('/scores/answer-key/parse-pdf', {
+        url: akExpFileUrl.trim(),
+        expectedNumChoices: akNumChoices,
+      });
+      applyParsedPdfAnswerKey(data);
+    } catch (err) {
+      setAkPdfError(err.message || 'Google Drive PDF 자동 인식에 실패했습니다.');
+    } finally {
+      setAkPdfParsing(false);
+    }
   };
 
   const applyCategoryRangeMap = () => {
@@ -448,13 +571,23 @@ export default function ScoreInput() {
 
   const applyQuickAnswerString = (rawStr) => {
     setAkQuickString(rawStr);
-    const digits = (rawStr.match(/\d/g) || []).map(Number).filter(n => n >= 1 && n <= akNumChoices);
-    if (digits.length === 0) return;
-    const next = { ...akAnswers };
-    digits.slice(0, akNumQuestions).forEach((ans, idx) => {
-      next[idx + 1] = ans;
+    const parsed = parseQuickAnswersInput(rawStr, akNumQuestions, akNumChoices, akQuestionChoices);
+    const entries = Object.entries(parsed);
+    if (entries.length === 0) return;
+    setAkAnswers(prev => {
+      const next = { ...prev };
+      entries.forEach(([qNum, val]) => {
+        next[Number(qNum)] = val;
+      });
+      return next;
     });
-    setAkAnswers(next);
+    const autoMulti = {};
+    entries.forEach(([qNum, val]) => {
+      if (Array.isArray(val) && val.length > 1) autoMulti[Number(qNum)] = true;
+    });
+    if (Object.keys(autoMulti).length > 0) {
+      setAkMultiSelect(prev => ({ ...prev, ...autoMulti }));
+    }
   };
 
   // 문항 범위별 해설지 쪽수 일괄 배정 (예: "1-5:1, 6-10:2, 11:3")
@@ -555,10 +688,19 @@ export default function ScoreInput() {
       };
     }
 
+    const baseChoices = clampChoiceCount(akNumChoices);
     const questions = [];
     for (let i = 1; i <= akNumQuestions; i++) {
-      if (!akAnswers[i]) { setMsg(`${i}번 문항의 정답을 선택하세요.`); return; }
-      const q = { num: i, answer: akAnswers[i] };
+      const qChoices = clampChoiceCount(akQuestionChoices[i] || baseChoices);
+      const normAns = normalizeAnswerValue(akAnswers[i], qChoices);
+      if (!hasAnswerValue(normAns)) { setMsg(`${i}번 문항의 정답을 선택하세요.`); return; }
+      const q = { num: i, answer: normAns };
+      if (akQuestionChoices[i] && qChoices !== baseChoices) {
+        q.numChoices = qChoices;
+      }
+      if (akMultiSelect[i] || (Array.isArray(normAns) && normAns.length > 1)) {
+        q.multiSelect = true;
+      }
       if (akScoringType === 'individual') q.points = akPoints[i] !== undefined ? parseFloat(akPoints[i]) : akDefaultPoints;
       if (typeof akExplanations[i] === 'string' && akExplanations[i].trim()) {
         q.explanation = akExplanations[i].trim();
@@ -582,7 +724,7 @@ export default function ScoreInput() {
     try {
       await apiPost(`/scores/exams/${akExamId}/answer-key`, {
         numQuestions: akNumQuestions,
-        numChoices: akNumChoices,
+        numChoices: baseChoices,
         scoringType: akScoringType,
         maxScore: akMaxScore,
         defaultPoints: akDefaultPoints,
@@ -713,21 +855,34 @@ export default function ScoreInput() {
     setOmrLoading(false);
   };
 
-  const setOmrAnswer = (studentId, qNum, answer) => {
-    setOmrStudentAnswers(prev => ({ ...prev, [studentId]: { ...(prev[studentId] || {}), [qNum]: answer } }));
+  const setOmrAnswer = (studentId, qNum, choiceNum, isMulti = false) => {
+    setOmrStudentAnswers(prev => {
+      const cur = prev[studentId] || {};
+      const nextVal = toggleChoiceInAnswer(cur[qNum], choiceNum, isMulti, false);
+      const nextMap = { ...cur };
+      if (nextVal === null) delete nextMap[qNum];
+      else nextMap[qNum] = nextVal;
+      return { ...prev, [studentId]: nextMap };
+    });
   };
 
-  // 조교·관리자용 개별 학생 빠른 답안 문자열 입력 (예: "31425...")
+  // 조교·관리자용 개별 학생 빠른 답안 문자열 입력 (예: "31425..." 또는 10지선다/복수: "3 1 1,3 10 5")
   const applyQuickStudentOmrString = (studentId, rawStr) => {
     setOmrQuickInputByStudent(prev => ({ ...prev, [studentId]: rawStr }));
     const numQ = omrAnswerKey?.numQuestions || 0;
-    const numC = omrAnswerKey?.numChoices || 5;
-    const digits = (rawStr.match(/\d/g) || []).map(Number).filter(n => n >= 1 && n <= numC);
-    if (digits.length === 0 || numQ === 0) return;
+    const numC = clampChoiceCount(omrAnswerKey?.numChoices || 5);
+    if (numQ === 0) return;
+    const perQChoices = {};
+    (omrAnswerKey?.questions || []).forEach(q => {
+      if (q.numChoices) perQChoices[q.num] = q.numChoices;
+    });
+    const parsed = parseQuickAnswersInput(rawStr, numQ, numC, perQChoices);
+    const entries = Object.entries(parsed);
+    if (entries.length === 0) return;
     setOmrStudentAnswers(prev => {
       const next = { ...(prev[studentId] || {}) };
-      digits.slice(0, numQ).forEach((ans, idx) => {
-        next[idx + 1] = ans;
+      entries.forEach(([qNum, val]) => {
+        next[Number(qNum)] = val;
       });
       return { ...prev, [studentId]: next };
     });
@@ -789,7 +944,7 @@ export default function ScoreInput() {
     const equalPoints = numQ > 0 ? (key.maxScore || 100) / numQ : 0;
     for (let i = 1; i <= numQ; i++) {
       const keyQ = (key.questions || []).find(q => q.num === i);
-      if (keyQ && Number(answers[i]) === Number(keyQ.answer)) {
+      if (keyQ && areChoicesEqual(answers[i], keyQ.answer)) {
         correct++;
         totalScore += key.scoringType === 'individual' ? (keyQ.points !== undefined ? Number(keyQ.points) : (Number(key.defaultPoints) || 0)) : equalPoints;
       }
@@ -803,7 +958,7 @@ export default function ScoreInput() {
     Object.entries(omrStudentAnswers).forEach(([studentId, answers]) => {
       const answerList = [];
       for (let i = 1; i <= omrAnswerKey.numQuestions; i++) {
-        if (answers[i]) answerList.push({ num: i, answer: answers[i] });
+        if (hasAnswerValue(answers[i])) answerList.push({ num: i, answer: answers[i] });
       }
       if (answerList.length > 0) {
         const result = calculateOmrScore(parseInt(studentId));
@@ -814,7 +969,7 @@ export default function ScoreInput() {
     try {
       await apiPost(`/scores/exams/${omrExamId}/submit-answers-batch`, { submissions });
       setMsg(`${submissions.length}명의 답안이 저장되었습니다.`);
-      loadOmrData(omrExamId);
+      loadOmrData(omrExamId, omrFilterSchool, omrFilterGrade);
       setTimeout(() => setMsg(''), 3000);
     } catch (err) { setMsg(err.message); }
   };
@@ -976,17 +1131,34 @@ export default function ScoreInput() {
       <div className="tabs" style={{ marginBottom: 12, fontFamily: FONT_D }}>
         <button className={`tab ${mainTab === 'examScore' ? 'active' : ''}`}
           style={{ fontFamily: FONT_D }}
-          onClick={() => setMainTab('examScore')}>
+          onClick={() => {
+            setMainTab('examScore');
+            loadExams();
+            if (selectedExam) selectExam(selectedExam);
+          }}>
           시험 & 성적
         </button>
         <button className={`tab ${mainTab === 'answerKey' ? 'active' : ''}`}
           style={{ fontFamily: FONT_D }}
-          onClick={() => setMainTab('answerKey')}>
+          onClick={() => {
+            setMainTab('answerKey');
+            if (!akExamId && selectedExam) {
+              const id = String(selectedExam);
+              setAkExamId(id);
+              const ex = exams.find(x => x.id === selectedExam);
+              if (ex) setAkMaxScore(ex.max_score || 100);
+              loadAnswerKey(id);
+            }
+          }}>
           정답키 설정
         </button>
         <button className={`tab ${mainTab === 'omrInput' ? 'active' : ''}`}
           style={{ fontFamily: FONT_D }}
-          onClick={() => { setMainTab('omrInput'); loadOmrExams(); }}>
+          onClick={() => {
+            setMainTab('omrInput');
+            loadOmrExams();
+            if (omrExamId) loadOmrData(omrExamId, omrFilterSchool, omrFilterGrade);
+          }}>
           OMR 입력
         </button>
       </div>
@@ -1186,8 +1358,44 @@ export default function ScoreInput() {
                 {/* 성적 입력 영역 */}
                 <div className="card" style={{ padding: 16, flex: 1, minWidth: 0 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
-                    <h3 style={{ margin: 0, fontSize: 16 }}>{exam?.name} - 성적 입력</h3>
-                    <span style={{ fontSize: 12, color: 'var(--muted-foreground)' }}>만점: {exam?.max_score}점 · 대상: {filteredStudents.length}명</span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <h3 style={{ fontFamily: FONT_D, margin: 0, fontSize: 16, fontWeight: 700, color: '#102044' }}>{exam?.name} - 성적 입력</h3>
+                      <span style={{ fontFamily: FONT_D, fontSize: 12, color: '#64748B' }}>만점: {exam?.max_score}점 · 대상: {filteredStudents.length}명</span>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const id = String(selectedExam);
+                          setMainTab('answerKey');
+                          setAkExamId(id);
+                          if (exam) setAkMaxScore(exam.max_score || 100);
+                          loadAnswerKey(id);
+                        }}
+                        style={{
+                          fontFamily: FONT_D, fontSize: 11.5, fontWeight: 700, padding: '5px 10px', borderRadius: 6,
+                          border: '1px solid #102044', background: '#102044', color: '#FFFFFF', cursor: 'pointer',
+                        }}
+                      >
+                        정답키 · PDF 자동인식 &rarr;
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const id = String(selectedExam);
+                          setMainTab('omrInput');
+                          loadOmrExams();
+                          setOmrExamId(id);
+                          loadOmrData(id, omrFilterSchool, omrFilterGrade);
+                        }}
+                        style={{
+                          fontFamily: FONT_D, fontSize: 11.5, fontWeight: 700, padding: '5px 10px', borderRadius: 6,
+                          border: '1px solid #DCE2EC', background: '#F8F9FB', color: '#102044', cursor: 'pointer',
+                        }}
+                      >
+                        OMR 입력 · 정답률 &rarr;
+                      </button>
+                    </div>
                   </div>
 
                   {filteredStudents.length === 0 ? (
@@ -1746,15 +1954,45 @@ export default function ScoreInput() {
                           </>
                         )}
                         <div style={{ flex: '1 1 240px' }}>
-                          <label style={{ fontFamily: FONT_D, fontSize: 11.5, fontWeight: 700, color: '#102044', display: 'block', marginBottom: 4 }}>정답 번호 공개 시점 (베끼기 방지)</label>
+                          <label style={{ fontFamily: FONT_D, fontSize: 11.5, fontWeight: 700, color: '#102044', display: 'block', marginBottom: 4 }}>정답·해설 공개 방식 (베끼기 방지)</label>
                           <select value={akRevealAnswersPolicy} onChange={e => setAkRevealAnswersPolicy(e.target.value)}
                             style={{ width: '100%', padding: '6px 8px', border: '1px solid #DCE2EC', borderRadius: 6, fontSize: 12 }}>
+                            <option value="correct_only">맞힌 문항만 정답·해설 공개 (틀린 문항은 맞힐 때까지 비공개)</option>
                             <option value="after_final">재제출 모두 완료 후 공개 (1차 후에는 점수·O/X만 표시)</option>
                             <option value="immediate">1차 제출 즉시 정답 번호까지 공개</option>
                             <option value="never">학생에게 정답 번호 비공개 (점수·O/X만 표시)</option>
                           </select>
                         </div>
                       </div>
+                      {akRevealAnswersPolicy === 'correct_only' && (
+                        <div style={{
+                          marginTop: 10, padding: '8px 11px', borderRadius: 7,
+                          background: '#FAF6EE', border: '1px solid #E3D5BA',
+                          display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8,
+                        }}>
+                          <span style={{ fontSize: 11.5, color: '#7F5C24', lineHeight: 1.5 }}>
+                            <strong style={{ fontFamily: FONT_D }}>맞힐 때까지 비공개 모드:</strong> 맞힌 문항은 즉시 정답·해설이 열리고, 틀린 문항은 오답 재도전으로 맞힐 때까지 비공개로 유지됩니다.
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAkAllowResubmit(true);
+                              setAkMaxAttempts(0);
+                              setAkResubmitCooldownMinutes(0);
+                              setAkResubmitMode('wrong_only');
+                              setMsg('맞힐 때까지 무한 재도전(쿨타임 0분 · 틀린 문항만 마킹) 추천 세팅이 적용되었습니다.');
+                              setTimeout(() => setMsg(''), 2500);
+                            }}
+                            style={{
+                              fontFamily: FONT_D, fontSize: 11, fontWeight: 700,
+                              padding: '5px 10px', borderRadius: 6, border: 'none',
+                              background: '#102044', color: '#FFFFFF', cursor: 'pointer', whiteSpace: 'nowrap',
+                            }}
+                          >
+                            맞힐 때까지 재도전 추천 세팅 적용
+                          </button>
+                        </div>
+                      )}
 
                       {/* 문항별 정답률 · 선지 분포 공개 설정 */}
                       <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap', marginTop: 12, paddingTop: 10, borderTop: '1px solid #EAEFF5' }}>
@@ -1790,14 +2028,151 @@ export default function ScoreInput() {
                   </div>
                 </div>
 
-                {/* 2. 문항 수 · 선택지 · 만점 · 배점 방식 */}
+                {/* 1.5 PDF · 이미지 정답표 AI 자동 인식 패널 */}
+                <div
+                  onDragOver={e => { e.preventDefault(); setAkPdfDragging(true); }}
+                  onDragLeave={() => setAkPdfDragging(false)}
+                  onDrop={e => {
+                    e.preventDefault();
+                    setAkPdfDragging(false);
+                    const file = e.dataTransfer?.files?.[0];
+                    if (file) handleParseAnswerKeyPdfFile(file);
+                  }}
+                  style={{
+                    marginBottom: 16, padding: 14, borderRadius: 10,
+                    background: akPdfDragging ? '#F4F6FA' : '#FFFFFF',
+                    border: akPdfDragging ? '1.5px dashed #102044' : '1px solid #DCE2EC',
+                    transition: 'background 0.15s ease, border-color 0.15s ease',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                    <div style={{ minWidth: 0, flex: '1 1 260px' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                        <span style={{ fontFamily: FONT_D, fontSize: 13.5, fontWeight: 700, color: '#102044' }}>
+                          PDF · 이미지 정답표 자동 인식
+                        </span>
+                        <span style={{
+                          fontFamily: FONT_D, fontSize: 10.5, fontWeight: 700, padding: '2px 7px', borderRadius: 4,
+                          background: '#F4F6FA', color: '#102044', border: '1px solid #DCE2EC',
+                        }}>
+                          AI 자동 입력
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11.5, color: '#64748B', marginTop: 3, lineHeight: 1.5 }}>
+                        정답표·해설지 PDF 또는 캡처 사진을 올리면 문항 수, 객관식 정답(①~⑩ · 복수정답 포함), 배점, 영역, 해설 쪽수를 자동으로 인식해 아래에 채워줍니다. (드래그앤드롭 가능 · 최대 15MB)
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <input
+                        ref={akPdfInputRef}
+                        type="file"
+                        accept="application/pdf,.pdf,image/png,image/jpeg,image/webp"
+                        style={{ display: 'none' }}
+                        onChange={e => {
+                          const file = e.target.files?.[0];
+                          if (file) handleParseAnswerKeyPdfFile(file);
+                        }}
+                      />
+                      <button
+                        type="button"
+                        disabled={akPdfParsing}
+                        onClick={() => akPdfInputRef.current?.click()}
+                        style={{
+                          fontFamily: FONT_D, fontSize: 12, fontWeight: 700,
+                          padding: '7px 14px', borderRadius: 7, cursor: akPdfParsing ? 'wait' : 'pointer',
+                          border: '1px solid #102044', background: '#102044', color: '#FFFFFF',
+                          opacity: akPdfParsing ? 0.65 : 1,
+                        }}
+                      >
+                        {akPdfParsing ? 'PDF 분석 중...' : 'PDF / 사진 올리기'}
+                      </button>
+
+                      {akExpFileUrl.trim() && /drive\.google\.com|docs\.google\.com/i.test(akExpFileUrl) && (
+                        <button
+                          type="button"
+                          disabled={akPdfParsing}
+                          onClick={handleParseAnswerKeyFromDrive}
+                          style={{
+                            fontFamily: FONT_D, fontSize: 11.5, fontWeight: 700,
+                            padding: '7px 11px', borderRadius: 7, cursor: akPdfParsing ? 'wait' : 'pointer',
+                            border: '1px solid #DCE2EC', background: '#F8F9FB', color: '#102044',
+                            opacity: akPdfParsing ? 0.65 : 1,
+                          }}
+                        >
+                          연동된 Drive PDF에서 자동 인식
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {akPdfParsing && (
+                    <div style={{
+                      marginTop: 10, padding: '9px 11px', borderRadius: 7,
+                      background: '#F4F6FA', border: '1px solid #DCE2EC',
+                      fontFamily: FONT_D, fontSize: 12, fontWeight: 600, color: '#102044',
+                    }}>
+                      PDF에서 문항 번호 · 정답(①~⑩ · 복수정답) · 배점 · 영역을 읽고 있습니다... (문서 크기에 따라 5~20초 소요)
+                    </div>
+                  )}
+
+                  {akPdfError && (
+                    <div style={{
+                      marginTop: 10, padding: '9px 11px', borderRadius: 7,
+                      background: '#FAF3F3', border: '1px solid #E0C8CA',
+                      fontFamily: FONT_D, fontSize: 12, fontWeight: 600, color: '#913E43',
+                    }}>
+                      {akPdfError}
+                    </div>
+                  )}
+
+                  {akPdfResult && (
+                    <div style={{
+                      marginTop: 10, padding: '10px 12px', borderRadius: 7,
+                      background: '#F1F6F3', border: '1px solid #CADAD1',
+                      display: 'flex', flexDirection: 'column', gap: 6,
+                    }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                        <span style={{ fontFamily: FONT_D, fontSize: 12.5, fontWeight: 700, color: '#335B48' }}>
+                          자동 인식 완료: {akPdfResult.recognizedCount}문항 입력됨
+                          {akPdfResult.scoringType === 'individual' ? ' · 문항별 배점 반영' : ''}
+                          {akPdfResult.categoriesDetectedCount > 0 ? ` · 영역 ${akPdfResult.categoriesDetectedCount}문항` : ''}
+                          {akPdfResult.pagesDetectedCount > 0 ? ` · 해설 쪽수 ${akPdfResult.pagesDetectedCount}문항` : ''}
+                        </span>
+                        <span style={{ fontFamily: FONT_D, fontSize: 11, color: '#64748B' }}>
+                          {akPdfResult.source}
+                        </span>
+                      </div>
+                      {akPdfResult.summaryNote && (
+                        <div style={{ fontSize: 11.5, color: '#1E293B' }}>{akPdfResult.summaryNote}</div>
+                      )}
+                      {Array.isArray(akPdfResult.warnings) && akPdfResult.warnings.length > 0 && (
+                        <div style={{
+                          padding: '7px 10px', borderRadius: 6,
+                          background: '#FAF6EE', border: '1px solid #E3D5BA',
+                          fontSize: 11.5, color: '#7F5C24', fontWeight: 600,
+                          display: 'flex', flexDirection: 'column', gap: 2,
+                        }}>
+                          {akPdfResult.warnings.map((w, idx) => (
+                            <div key={idx}>· {w}</div>
+                          ))}
+                        </div>
+                      )}
+                      <div style={{ fontSize: 11, color: '#335B48' }}>
+                        아래 <strong>빠른 정답 마킹</strong>에서 오인식된 번호가 없는지 확인한 뒤 맨 아래 <strong>저장</strong> 버튼을 눌러주세요.
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* 2. 문항 수 · 선택지(3~10지선다) · 만점 · 배점 방식 */}
                 <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', marginBottom: 14 }}>
                   <div style={{ flex: '1 1 130px' }}>
                     <label style={{ fontFamily: FONT_D, fontSize: 11.5, fontWeight: 700, color: '#102044', display: 'block', marginBottom: 4 }}>문제 수 (1~100)</label>
-                    <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                    <div style={{ display: 'flex', gap: 4, alignItems: 'center', flexWrap: 'wrap' }}>
                       <input type="number" min="1" max="100" value={akNumQuestions}
                         onChange={e => setAkNumQuestions(Math.max(1, Math.min(100, parseInt(e.target.value) || 1)))}
-                        style={{ fontFamily: FONT_D, width: 70, padding: '5px 8px', border: '1px solid #DCE2EC', borderRadius: 6, fontSize: 13 }} />
+                        style={{ fontFamily: FONT_D, width: 64, padding: '5px 8px', border: '1px solid #DCE2EC', borderRadius: 6, fontSize: 13 }} />
                       {[10, 20, 25, 30, 45].map(n => (
                         <button key={n} type="button" onClick={() => setAkNumQuestions(n)}
                           style={{
@@ -1809,17 +2184,24 @@ export default function ScoreInput() {
                       ))}
                     </div>
                   </div>
-                  <div style={{ flex: '1 1 160px' }}>
-                    <label style={{ fontFamily: FONT_D, fontSize: 11.5, fontWeight: 700, color: '#102044', display: 'block', marginBottom: 4 }}>선택지 수</label>
-                    <div style={{ display: 'flex', gap: 8, paddingTop: 4 }}>
-                      {[3, 4, 5].map(c => (
-                        <label key={c} style={{ fontFamily: FONT_D, fontSize: 12, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 3, cursor: 'pointer' }}>
-                          <input type="radio" name="akChoices" checked={akNumChoices === c} onChange={() => setAkNumChoices(c)} /> {c}지선다
-                        </label>
+                  <div style={{ flex: '1 1 220px' }}>
+                    <label style={{ fontFamily: FONT_D, fontSize: 11.5, fontWeight: 700, color: '#102044', display: 'block', marginBottom: 4 }}>기본 선택지 수 (최대 10지선다)</label>
+                    <div style={{ display: 'flex', gap: 4, alignItems: 'center', flexWrap: 'wrap' }}>
+                      <input type="number" min="3" max="10" value={akNumChoices}
+                        onChange={e => setAkNumChoices(clampChoiceCount(e.target.value, 5))}
+                        style={{ fontFamily: FONT_D, width: 54, padding: '5px 6px', border: '1px solid #DCE2EC', borderRadius: 6, fontSize: 13, textAlign: 'center' }} />
+                      {[3, 4, 5, 6, 8, 10].map(c => (
+                        <button key={c} type="button" onClick={() => setAkNumChoices(c)}
+                          style={{
+                            fontFamily: FONT_D, fontSize: 11, padding: '4px 7px', borderRadius: 5, cursor: 'pointer',
+                            border: akNumChoices === c ? '1px solid #102044' : '1px solid #DCE2EC',
+                            background: akNumChoices === c ? '#102044' : '#FFFFFF',
+                            color: akNumChoices === c ? '#FFFFFF' : '#1E293B', fontWeight: 600,
+                          }}>{c}지</button>
                       ))}
                     </div>
                   </div>
-                  <div style={{ flex: '0 1 90px' }}>
+                  <div style={{ flex: '0 1 84px' }}>
                     <label style={{ fontFamily: FONT_D, fontSize: 11.5, fontWeight: 700, color: '#102044', display: 'block', marginBottom: 4 }}>만점</label>
                     <input type="number" min="1" max="1000" value={akMaxScore}
                       onChange={e => setAkMaxScore(Math.max(1, parseInt(e.target.value) || 100))}
@@ -1862,87 +2244,166 @@ export default function ScoreInput() {
                     <input
                       value={akQuickString}
                       onChange={e => applyQuickAnswerString(e.target.value)}
-                      placeholder="예: 3142512345..."
-                      style={{ width: 170, padding: '4px 8px', border: '1px solid #DCE2EC', borderRadius: 6, fontSize: 12, fontFamily: 'monospace' }}
+                      placeholder="예: 31425 또는 3 1,3 10 5"
+                      style={{ width: 205, padding: '4px 8px', border: '1px solid #DCE2EC', borderRadius: 6, fontSize: 12, fontFamily: 'monospace' }}
                     />
                   </div>
                 </div>
 
-                {/* 정답 입력 영역 (빠른 정답) */}
+                {/* 정답 입력 영역 (빠른 정답 + 문항별 선지 수 / 모두 고르시오 설정) */}
                 <div style={{ marginBottom: 14 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, flexWrap: 'wrap', gap: 6 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, flexWrap: 'wrap', gap: 6 }}>
                     <label style={{ fontFamily: FONT_D, fontSize: 12.5, fontWeight: 700, color: '#102044' }}>
-                      빠른 정답 마킹 ({Object.keys(akAnswers).filter(k => Number(k) <= akNumQuestions && akAnswers[k]).length}/{akNumQuestions}문항 입력됨)
+                      빠른 정답 마킹 ({Object.keys(akAnswers).filter(k => Number(k) <= akNumQuestions && hasAnswerValue(akAnswers[k])).length}/{akNumQuestions}문항 입력됨)
                       <span style={{ marginLeft: 8, fontSize: 11, fontWeight: 500, color: '#64748B' }}>
-                        문항 번호 클릭 시 아래 해설 입력란으로 이동
+                        문항별로 <strong>복수(모두 고르시오)</strong>·<strong>선지 수(3~10지)</strong> 개별 지정 가능 · 문번 클릭 시 해설란 이동
                       </span>
                     </label>
-                    <button type="button" onClick={() => { setAkAnswers({}); setAkQuickString(''); }}
+                    <button type="button" onClick={() => { setAkAnswers({}); setAkQuestionChoices({}); setAkMultiSelect({}); setAkQuickString(''); }}
                       style={{ fontFamily: FONT_D, fontSize: 11, color: '#64748B', background: 'none', border: 'none', cursor: 'pointer', textDecoration: 'underline' }}>
                       정답 초기화
                     </button>
                   </div>
-                  {(() => {
-                    const rows = [];
-                    for (let row = 0; row < Math.ceil(akNumQuestions / 5); row++) {
-                      const items = [];
-                      for (let col = 0; col < 5; col++) {
-                        const qNum = row * 5 + col + 1;
-                        if (qNum > akNumQuestions) break;
-                        const hasExp = Boolean(
-                          (typeof akExplanations[qNum] === 'string' && akExplanations[qNum].trim()) ||
-                          akExpPages[qNum] ||
-                          (typeof akExpUrls[qNum] === 'string' && akExpUrls[qNum].trim())
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(222px, 1fr))', gap: 7 }}>
+                    {Array.from({ length: akNumQuestions }, (_, i) => i + 1).map(qNum => {
+                      const qChoices = clampChoiceCount(akQuestionChoices[qNum] || akNumChoices);
+                      const isMulti = Boolean(akMultiSelect[qNum] || (Array.isArray(akAnswers[qNum]) && akAnswers[qNum].length > 1));
+                      const selectedSet = new Set(toChoiceArray(akAnswers[qNum], qChoices));
+                      const isExtended = qChoices > 5;
+                      const hasExp = Boolean(
+                        (typeof akExplanations[qNum] === 'string' && akExplanations[qNum].trim()) ||
+                        akExpPages[qNum] ||
+                        (typeof akExpUrls[qNum] === 'string' && akExpUrls[qNum].trim())
+                      );
+                      const renderAkBubble = (n) => {
+                        const isSel = selectedSet.has(n);
+                        return (
+                          <button
+                            key={n}
+                            type="button"
+                            onClick={() => setAkAnswers(prev => {
+                              const nextVal = toggleChoiceInAnswer(prev[qNum], n, isMulti, false);
+                              const next = { ...prev };
+                              if (nextVal === null) delete next[qNum];
+                              else next[qNum] = nextVal;
+                              return next;
+                            })}
+                            style={{
+                              fontFamily: FONT_D,
+                              width: 26, height: 26, borderRadius: '50%', border: '1.5px solid',
+                              borderColor: isSel ? '#102044' : '#CBD5E1',
+                              background: isSel ? '#102044' : '#FFFFFF',
+                              color: isSel ? '#FFFFFF' : '#1E293B',
+                              fontSize: n >= 10 ? 11 : 12, fontWeight: 600, cursor: 'pointer',
+                              display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 0
+                            }}
+                          >
+                            {CHOICE_SYMBOLS[n] || n}
+                          </button>
                         );
-                        items.push(
-                          <div key={qNum} style={{ display: 'flex', alignItems: 'center', gap: 3, minWidth: 0 }}>
-                            <button
-                              type="button"
-                              onClick={() => jumpToAdminExplanation(qNum)}
-                              title={`${qNum}번 해설 쪽수·링크 설정으로 이동`}
-                              style={{
-                                fontFamily: FONT_D, fontSize: 11.5, fontWeight: 700, width: 28, textAlign: 'right', flexShrink: 0,
-                                background: 'none', border: 'none', padding: 0, cursor: 'pointer',
-                                color: hasExp ? '#335B48' : '#102044',
-                                textDecoration: hasExp ? 'underline' : 'none',
-                              }}
-                            >
-                              {qNum}.
-                            </button>
-                            <div style={{ display: 'flex', gap: 2 }}>
-                              {Array.from({ length: akNumChoices }, (_, i) => i + 1).map(n => {
-                                const symbols = ['', '\u2460', '\u2461', '\u2462', '\u2463', '\u2464'];
-                                return (
-                                  <button key={n} type="button" onClick={() => setAkAnswers(prev => ({ ...prev, [qNum]: n }))}
-                                    style={{
-                                      fontFamily: FONT_D,
-                                      width: 26, height: 26, borderRadius: '50%', border: '1.5px solid',
-                                      borderColor: akAnswers[qNum] === n ? '#102044' : '#CBD5E1',
-                                      background: akAnswers[qNum] === n ? '#102044' : '#FFFFFF',
-                                      color: akAnswers[qNum] === n ? '#FFFFFF' : '#1E293B',
-                                      fontSize: 12, fontWeight: 600, cursor: 'pointer',
-                                      display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 0
-                                    }}>{symbols[n]}</button>
-                                );
-                              })}
+                      };
+                      return (
+                        <div key={qNum} style={{
+                          padding: '7px 9px', borderRadius: 7,
+                          background: isMulti || akQuestionChoices[qNum] ? '#F8F9FB' : '#FFFFFF',
+                          border: isMulti || akQuestionChoices[qNum] ? '1px solid #BCC6D6' : '1px solid #EAEFF5',
+                          display: 'flex', flexDirection: 'column', gap: 5, minWidth: 0,
+                        }}>
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                              <button
+                                type="button"
+                                onClick={() => jumpToAdminExplanation(qNum)}
+                                title={`${qNum}번 해설 쪽수·링크 설정으로 이동`}
+                                style={{
+                                  fontFamily: FONT_D, fontSize: 12, fontWeight: 700, minWidth: 24, textAlign: 'left',
+                                  background: 'none', border: 'none', padding: 0, cursor: 'pointer',
+                                  color: hasExp ? '#335B48' : '#102044',
+                                  textDecoration: hasExp ? 'underline' : 'none',
+                                }}
+                              >
+                                {qNum}.
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const nextOn = !isMulti;
+                                  setAkMultiSelect(prev => {
+                                    const next = { ...prev };
+                                    if (nextOn) next[qNum] = true;
+                                    else delete next[qNum];
+                                    return next;
+                                  });
+                                  if (!nextOn && Array.isArray(akAnswers[qNum]) && akAnswers[qNum].length > 1) {
+                                    setAkAnswers(prev => ({ ...prev, [qNum]: akAnswers[qNum][0] }));
+                                  }
+                                }}
+                                title="모두 고르시오 (복수 정답) 토글"
+                                style={{
+                                  fontFamily: FONT_D, fontSize: 10, fontWeight: 700,
+                                  padding: '1px 6px', borderRadius: 4, cursor: 'pointer',
+                                  border: isMulti ? '1px solid #102044' : '1px solid #DCE2EC',
+                                  background: isMulti ? '#102044' : '#F8F9FB',
+                                  color: isMulti ? '#FFFFFF' : '#64748B',
+                                }}
+                              >
+                                {isMulti ? '복수 ON' : '복수'}
+                              </button>
+                              <select
+                                value={akQuestionChoices[qNum] || ''}
+                                onChange={e => {
+                                  const raw = e.target.value;
+                                  const newCap = raw ? clampChoiceCount(raw) : akNumChoices;
+                                  setAkQuestionChoices(prev => {
+                                    const next = { ...prev };
+                                    if (!raw || Number(raw) === akNumChoices) delete next[qNum];
+                                    else next[qNum] = newCap;
+                                    return next;
+                                  });
+                                  setAkAnswers(prev => {
+                                    const pruned = normalizeAnswerValue(prev[qNum], newCap);
+                                    const next = { ...prev };
+                                    if (pruned === null) delete next[qNum];
+                                    else next[qNum] = pruned;
+                                    return next;
+                                  });
+                                }}
+                                title="이 문항만 선택지 수 개별 변경 (예: 5지선다 시험 중 10지선다 문항)"
+                                style={{
+                                  fontFamily: FONT_D, fontSize: 10, fontWeight: 600,
+                                  padding: '1px 3px', borderRadius: 4,
+                                  border: akQuestionChoices[qNum] ? '1px solid #102044' : '1px solid #DCE2EC',
+                                  background: '#FFFFFF', color: akQuestionChoices[qNum] ? '#102044' : '#64748B',
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                <option value="">기본({akNumChoices}지)</option>
+                                {[3, 4, 5, 6, 7, 8, 9, 10].map(c => (
+                                  <option key={c} value={c}>{c}지선다</option>
+                                ))}
+                              </select>
                             </div>
                             {akScoringType === 'individual' && (
                               <input type="number" min="0" step="0.5"
                                 value={akPoints[qNum] !== undefined ? akPoints[qNum] : akDefaultPoints}
                                 onChange={e => setAkPoints(prev => ({ ...prev, [qNum]: parseFloat(e.target.value) || 0 }))}
-                                style={{ fontFamily: FONT_D, width: 38, padding: '2px 4px', border: '1px solid #DCE2EC', borderRadius: 4, fontSize: 10, textAlign: 'center' }} />
+                                style={{ fontFamily: FONT_D, width: 38, padding: '1px 4px', border: '1px solid #DCE2EC', borderRadius: 4, fontSize: 10, textAlign: 'center' }} />
                             )}
                           </div>
-                        );
-                      }
-                      rows.push(
-                        <div key={row} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(185px, 1fr))', gap: 6, marginBottom: 4 }}>
-                          {items}
+                          {isExtended ? (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                              <div style={{ display: 'flex', gap: 3 }}>{[1, 2, 3, 4, 5].map(renderAkBubble)}</div>
+                              <div style={{ display: 'flex', gap: 3 }}>{Array.from({ length: qChoices - 5 }, (_, idx) => idx + 6).map(renderAkBubble)}</div>
+                            </div>
+                          ) : (
+                            <div style={{ display: 'flex', gap: 3 }}>
+                              {Array.from({ length: qChoices }, (_, idx) => idx + 1).map(renderAkBubble)}
+                            </div>
+                          )}
                         </div>
                       );
-                    }
-                    return rows;
-                  })()}
+                    })}
+                  </div>
                 </div>
 
                 {/* 정답과 해설 연동 영역 (Google Drive · 네이버 MYBOX / N드라이브) */}
@@ -2164,8 +2625,10 @@ export default function ScoreInput() {
                           {/* 문항별 쪽수 · 영역 · 개별 파일 링크 · 짧은 메모 리스트 */}
                           <div style={{ display: 'flex', flexDirection: 'column', gap: 7, maxHeight: 400, overflowY: 'auto' }}>
                             {Array.from({ length: akNumQuestions }, (_, i) => i + 1).map(qNum => {
-                              const symbols = ['', '\u2460', '\u2461', '\u2462', '\u2463', '\u2464'];
                               const ansVal = akAnswers[qNum];
+                              const answered = hasAnswerValue(ansVal);
+                              const qChoices = clampChoiceCount(akQuestionChoices[qNum] || akNumChoices);
+                              const isMulti = Boolean(akMultiSelect[qNum] || (Array.isArray(ansVal) && ansVal.length > 1));
                               return (
                                 <div key={qNum} style={{
                                   background: '#FFFFFF', border: '1px solid #DCE2EC', borderRadius: 7, padding: '8px 10px',
@@ -2176,10 +2639,12 @@ export default function ScoreInput() {
                                     </span>
                                     <span style={{
                                       fontFamily: FONT_D, fontSize: 11, fontWeight: 600, padding: '1px 6px', borderRadius: 4,
-                                      background: ansVal ? '#F4F6FA' : '#FAF3F3',
-                                      color: ansVal ? '#102044' : '#913E43',
+                                      background: answered ? '#F4F6FA' : '#FAF3F3',
+                                      color: answered ? '#102044' : '#913E43',
                                     }}>
-                                      {ansVal ? `정답 ${symbols[ansVal] || ansVal}` : '정답 미선택'}
+                                      {answered ? `정답 ${formatChoiceLabel(ansVal, true)}` : '정답 미선택'}
+                                      {isMulti ? ' · 복수' : ''}
+                                      {akQuestionChoices[qNum] ? ` · ${qChoices}지` : ''}
                                     </span>
                                     <input
                                       type="text"
@@ -2317,7 +2782,10 @@ export default function ScoreInput() {
                     <span style={{ fontFamily: FONT_D, fontWeight: 700, color: omrAnswerKey.studentOmrEnabled ? '#335B48' : '#64748B' }}>
                       {omrAnswerKey.studentOmrEnabled ? '학생 앱 OMR 오픈' : '학생 앱 비공개'}
                     </span>
-                    <span>문항: <strong style={{ fontFamily: FONT_D, color: '#102044' }}>{omrAnswerKey.numQuestions}문항</strong> ({omrAnswerKey.numChoices || 5}지선다)</span>
+                    <span>
+                      문항: <strong style={{ fontFamily: FONT_D, color: '#102044' }}>{omrAnswerKey.numQuestions}문항</strong> ({omrAnswerKey.numChoices || 5}지선다
+                      {(omrAnswerKey.questions || []).some(q => q.multiSelect || (q.numChoices && q.numChoices !== (omrAnswerKey.numChoices || 5))) ? ' · 복수/확장 포함' : ''})
+                    </span>
                     <span>제한시간: <strong style={{ fontFamily: FONT_D, color: '#102044' }}>{omrAnswerKey.timeLimitMinutes ? `${omrAnswerKey.timeLimitMinutes}분` : '무제한'}</strong></span>
                     <span>
                       재제출: <strong style={{ fontFamily: FONT_D, color: '#102044' }}>
@@ -2326,6 +2794,14 @@ export default function ScoreInput() {
                           : '불가(1회만)'}
                       </strong>
                     </span>
+                    {omrAnswerKey.revealAnswersPolicy === 'correct_only' && (
+                      <span style={{
+                        fontFamily: FONT_D, fontSize: 11, fontWeight: 700, padding: '2px 7px', borderRadius: 4,
+                        background: '#FAF6EE', color: '#7F5C24', border: '1px solid #E3D5BA',
+                      }}>
+                        맞힌 문항만 정답·해설 공개
+                      </span>
+                    )}
                     <button type="button"
                       onClick={() => { setMainTab('answerKey'); setAkExamId(omrExamId); loadAnswerKey(omrExamId); }}
                       style={{ fontFamily: FONT_D, marginLeft: 'auto', fontSize: 11.5, color: '#102044', background: 'none', border: 'none', cursor: 'pointer', fontWeight: 700 }}>
@@ -2511,66 +2987,89 @@ export default function ScoreInput() {
                                   type="text"
                                   value={omrQuickInputByStudent[s.id] || ''}
                                   onChange={e => applyQuickStudentOmrString(s.id, e.target.value)}
-                                  placeholder={`예: 31425... (1~${omrAnswerKey.numChoices || 5} 숫자 ${omrAnswerKey.numQuestions || 0}개 연속 입력)`}
+                                  placeholder={`예: 31425... 또는 공백구분 3 1,3 10 5 (${omrAnswerKey.numQuestions || 0}문항)`}
                                   style={{
                                     flex: 1, minWidth: 200, padding: '5px 8px', fontSize: 12,
                                     border: '1px solid #DCE2EC', borderRadius: 6, background: '#F8F9FB',
                                   }}
                                 />
                                 <span style={{ fontFamily: FONT_D, fontSize: 11, fontWeight: 600, color: '#64748B', fontVariantNumeric: 'tabular-nums' }}>
-                                  {Object.keys(omrStudentAnswers[s.id] || {}).length}/{omrAnswerKey.numQuestions || 0}문항 입력됨
+                                  {Object.values(omrStudentAnswers[s.id] || {}).filter(hasAnswerValue).length}/{omrAnswerKey.numQuestions || 0}문항 입력됨
                                 </span>
                               </div>
 
                               {(() => {
                                 const numQ = omrAnswerKey.numQuestions || 0;
-                                const numC = omrAnswerKey.numChoices || 5;
+                                const numC = clampChoiceCount(omrAnswerKey.numChoices || 5);
                                 const keyQuestions = omrAnswerKey.questions || [];
                                 const studentAns = omrStudentAnswers[s.id] || {};
-                                const rows = [];
-                                for (let row = 0; row < Math.ceil(numQ / 5); row++) {
-                                  const items = [];
-                                  for (let col = 0; col < 5; col++) {
-                                    const qNum = row * 5 + col + 1;
-                                    if (qNum > numQ) break;
-                                    const correctAns = keyQuestions.find(q => q.num === qNum)?.answer;
-                                    const selectedAns = studentAns[qNum];
-                                    const isCorrect = selectedAns && Number(selectedAns) === Number(correctAns);
-                                    const isWrong = selectedAns && Number(selectedAns) !== Number(correctAns);
-                                    items.push(
-                                      <div key={qNum} style={{ display: 'flex', alignItems: 'center', gap: 3, minWidth: 0 }}>
-                                        <span style={{
-                                          fontFamily: FONT_D, fontSize: 11.5, fontWeight: 700, width: 24, textAlign: 'right', flexShrink: 0,
-                                          color: isCorrect ? '#335B48' : isWrong ? '#913E43' : '#1E293B'
-                                        }}>{qNum}.</span>
-                                        <div style={{ display: 'flex', gap: 2 }}>
-                                          {Array.from({ length: numC }, (_, i) => i + 1).map(n => {
-                                            const symbols = ['', '\u2460', '\u2461', '\u2462', '\u2463', '\u2464'];
-                                            const isSelected = Number(selectedAns) === n;
-                                            let bg = '#FFFFFF', borderC = '#CBD5E1', textC = '#1E293B';
-                                            if (isSelected && isCorrect) { bg = '#102044'; borderC = '#102044'; textC = '#FFFFFF'; }
-                                            else if (isSelected && isWrong) { bg = '#913E43'; borderC = '#913E43'; textC = '#FFFFFF'; }
-                                            return (
-                                              <button key={n} type="button" onClick={() => setOmrAnswer(s.id, qNum, n)}
-                                                style={{
-                                                  fontFamily: FONT_D,
-                                                  width: 26, height: 26, borderRadius: '50%', border: `1.5px solid ${borderC}`,
-                                                  background: bg, color: textC, fontSize: 12, fontWeight: 600, cursor: 'pointer',
-                                                  display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 0
-                                                }}>{symbols[n]}</button>
-                                            );
-                                          })}
+                                return (
+                                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(195px, 1fr))', gap: 6 }}>
+                                    {Array.from({ length: numQ }, (_, idx) => idx + 1).map(qNum => {
+                                      const keyQ = keyQuestions.find(q => q.num === qNum);
+                                      const correctAns = keyQ?.answer;
+                                      const qChoices = clampChoiceCount(keyQ?.numChoices || numC);
+                                      const isMulti = Boolean(keyQ?.multiSelect || (Array.isArray(correctAns) && correctAns.length > 1));
+                                      const selectedAns = studentAns[qNum];
+                                      const answered = hasAnswerValue(selectedAns);
+                                      const isCorrect = answered && areChoicesEqual(selectedAns, correctAns);
+                                      const isWrong = answered && !isCorrect;
+                                      const selectedSet = new Set(toChoiceArray(selectedAns, qChoices));
+                                      const isExtended = qChoices > 5;
+
+                                      const renderOmrBtn = (n) => {
+                                        const isSelected = selectedSet.has(n);
+                                        let bg = '#FFFFFF', borderC = '#CBD5E1', textC = '#1E293B';
+                                        if (isSelected && isCorrect) { bg = '#102044'; borderC = '#102044'; textC = '#FFFFFF'; }
+                                        else if (isSelected && isWrong) { bg = '#913E43'; borderC = '#913E43'; textC = '#FFFFFF'; }
+                                        return (
+                                          <button key={n} type="button" onClick={() => setOmrAnswer(s.id, qNum, n, isMulti)}
+                                            style={{
+                                              fontFamily: FONT_D,
+                                              width: 26, height: 26, borderRadius: '50%', border: `1.5px solid ${borderC}`,
+                                              background: bg, color: textC, fontSize: n >= 10 ? 11 : 12, fontWeight: 600, cursor: 'pointer',
+                                              display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 0
+                                            }}>{CHOICE_SYMBOLS[n] || n}</button>
+                                        );
+                                      };
+
+                                      return (
+                                        <div key={qNum} style={{
+                                          display: 'flex', alignItems: isExtended ? 'flex-start' : 'center', gap: 5,
+                                          padding: '5px 7px', borderRadius: 6, background: '#FFFFFF', border: '1px solid #EAEFF5',
+                                          minWidth: 0,
+                                        }}>
+                                          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 2, minWidth: 28, flexShrink: 0, paddingTop: isExtended ? 3 : 0 }}>
+                                            <span style={{
+                                              fontFamily: FONT_D, fontSize: 11.5, fontWeight: 700,
+                                              color: isCorrect ? '#335B48' : isWrong ? '#913E43' : '#1E293B'
+                                            }}>{qNum}.</span>
+                                            {isMulti && (
+                                              <span style={{ fontFamily: FONT_D, fontSize: 9, fontWeight: 700, color: '#102044', background: '#F4F6FA', padding: '0 3px', borderRadius: 3 }}>
+                                                복수
+                                              </span>
+                                            )}
+                                            {isExtended && qChoices !== numC && (
+                                              <span style={{ fontFamily: FONT_D, fontSize: 9, fontWeight: 600, color: '#64748B' }}>
+                                                {qChoices}지
+                                              </span>
+                                            )}
+                                          </div>
+                                          {isExtended ? (
+                                            <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                                              <div style={{ display: 'flex', gap: 2 }}>{[1, 2, 3, 4, 5].map(renderOmrBtn)}</div>
+                                              <div style={{ display: 'flex', gap: 2 }}>{Array.from({ length: qChoices - 5 }, (_, i) => i + 6).map(renderOmrBtn)}</div>
+                                            </div>
+                                          ) : (
+                                            <div style={{ display: 'flex', gap: 2 }}>
+                                              {Array.from({ length: qChoices }, (_, i) => i + 1).map(renderOmrBtn)}
+                                            </div>
+                                          )}
                                         </div>
-                                      </div>
-                                    );
-                                  }
-                                  rows.push(
-                                    <div key={row} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))', gap: 6, marginBottom: 4 }}>
-                                      {items}
-                                    </div>
-                                  );
-                                }
-                                return rows;
+                                      );
+                                    })}
+                                  </div>
+                                );
                               })()}
 
                               {/* 개별 학생 점수 미리보기 + 조교·관리자 CRUD 액션 바 */}
